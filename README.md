@@ -12,34 +12,23 @@
 
 ## Install
 
-You need Python 3.9 or newer and an installer for command-line tools: **pipx** or **uv**.
+```
+pip install progress-watch
+```
 
-**Ubuntu or Debian.** Recent Ubuntu blocks a plain `pip install` outside a virtual environment, so install pipx from apt first:
+This works on Windows, on macOS with Python from python.org, and inside any conda or virtual environment. It needs Python 3.9 or newer.
+
+**If pip says `externally-managed-environment`** (Ubuntu 23.04 and newer, Debian 12 and newer, Homebrew's Python on macOS): those systems keep pip out of the system Python on purpose. Use pipx, which gives the command its own environment:
 
 ```
-sudo apt install pipx
+sudo apt install pipx            # macOS: brew install pipx
 pipx ensurepath                  # then open a new terminal
 pipx install progress-watch
 ```
 
-**macOS:**
-
-```
-brew install pipx && pipx ensurepath
-pipx install progress-watch
-```
-
-**Windows** (PowerShell, Windows Terminal or cmd):
-
-```
-py -m pip install --user pipx
-py -m pipx ensurepath            # then open a new terminal
-pipx install progress-watch
-```
-
-**With uv, on any OS:** `uv tool install progress-watch`, or `uvx progress-watch hpc gpu-box` to run it without installing.
-
-**The newest code from GitHub:** `pipx install git+https://github.com/Tayyab-Tahir1/progress-watch`
+**Other ways:**
+- **With uv:** `uv tool install progress-watch`, or `uvx progress-watch hpc gpu-box` to run it without installing.
+- **The newest code from GitHub:** `pipx install git+https://github.com/Tayyab-Tahir1/progress-watch`
 
 This installs two commands, `progress` and `progress-watch`, which do the same thing. Use `progress-watch` on machines where another `progress` command already exists; many Linux systems ship an unrelated copy viewer with that name.
 
