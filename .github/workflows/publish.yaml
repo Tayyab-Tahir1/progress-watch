@@ -1,6 +1,6 @@
 # Publishes to PyPI when a GitHub release is published, with PyPI trusted publishing (no token
 # stored): on pypi.org add a publisher for project progress-watch, owner Tayyab-Tahir1,
-# repository progress-watch, workflow publish.yml, environment pypi.
+# repository progress-watch, workflow publish.yaml, environment pypi.
 name: publish
 on:
   release:
