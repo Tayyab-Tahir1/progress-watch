@@ -31,7 +31,7 @@ body{{margin:0;background:#0b0f14;padding:28px}}
 pre{{margin:0;padding:14px 18px 18px;color:#c9d1d9;font:13px/1.38 Menlo,"SF Mono",Consolas,monospace}}
 </style><div class="win"><div class="bar"><span class="dot" style="background:#ff5f56"></span>
 <span class="dot" style="background:#ffbd2e"></span><span class="dot" style="background:#27c93f">
-</span><span class="cmd">$ progress --hosts hpc me@workstation --interval 1</span></div>
+</span><span class="cmd">$ progress hpc me@workstation</span></div>
 <pre>{body}</pre></div>"""
 
 

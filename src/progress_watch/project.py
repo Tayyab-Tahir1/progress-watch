@@ -1,4 +1,5 @@
-"""Project files: where a project's unit folders are and how a unit's state is read."""
+"""Projects: their names (found from the folders jobs run in) and the optional project files
+that add a grid of runs."""
 from __future__ import annotations
 
 import itertools
@@ -10,11 +11,64 @@ from pathlib import Path
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "progress"
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+HOSTS_FILE = "last-hosts.txt"
+GENERIC = {"bin", "build", "code", "job", "jobs", "jobstats", "log", "logs", "notebooks", "out",
+           "output", "outputs", "results", "run", "runs", "script", "scripts", "slurm", "src",
+           "tmp", "work"}
+COPY_SUFFIX = re.compile(r"(hpc|cluster|remote|server|gpu)$")
+
+
+def dir_project(path: str) -> tuple[str, str]:
+    """The project a job or process belongs to, from the folder it runs in: (key, name).
+
+    '/home/me/sweep/jobstats' -> ('sweep', 'sweep'): helper folder names are skipped.
+    The key ignores case, punctuation and a trailing hpc/cluster/remote/server/gpu, so the copy
+    'Sweep_HPC' on a cluster and 'sweep' on a workstation are one project.
+    """
+    parts = [x for x in re.split(r"[\\/]+", path.strip()) if x]
+    while len(parts) > 1 and parts[-1].lower() in GENERIC:
+        parts.pop()
+    name = parts[-1] if parts else "?"
+    return name_key(name), name
+
+
+def name_key(name: str) -> str:
+    key = re.sub(r"[^a-z0-9]", "", name.lower())
+    return COPY_SUFFIX.sub("", key) or key
+
+
+def load_hosts() -> list[str]:
+    """The hosts of the last run, so `progress` alone watches the same machines."""
+    try:
+        return [x for x in (CONFIG_DIR / HOSTS_FILE).read_text(encoding="utf-8").splitlines() if x]
+    except OSError:
+        return []
+
+
+def save_hosts(hosts: list[str]) -> None:
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        (CONFIG_DIR / HOSTS_FILE).write_text("\n".join(hosts) + "\n", encoding="utf-8")
+    except OSError:
+        pass                                           # remembering is a convenience only
+
+
+def registered() -> dict[str, Path]:
+    """Registered project files by name (default.json and anything unreadable left out)."""
+    out = {}
+    for f in sorted(CONFIG_DIR.glob("*.json")) if CONFIG_DIR.is_dir() else []:
+        if f.stem == "default":
+            continue
+        try:
+            out[f.stem] = resolve(f)[0]
+        except SystemExit:
+            continue
+    return out
 
 
 def find_config(name: str | None, cwd: Path) -> tuple[Path, str] | None:
     """The project file and its name: --project NAME|FILE, else progress.json in cwd or a
-    parent, else the default project."""
+    parent. A NAME that is no file is returned as None here (it may be a found project)."""
     if name:
         if name == "none":
             return None
@@ -22,14 +76,11 @@ def find_config(name: str | None, cwd: Path) -> tuple[Path, str] | None:
         if p.is_file():
             return p.resolve(), p.resolve().parent.name
         p = CONFIG_DIR / f"{name}.json"
-        if p.is_file():
-            return resolve(p)
-        raise SystemExit(f"progress: no project {name!r} (looked for a file and {p})")
+        return resolve(p) if p.is_file() else None
     for d in (cwd, *cwd.parents):
         if (d / "progress.json").is_file():
             return d / "progress.json", d.name
-    default = CONFIG_DIR / "default.json"
-    return resolve(default) if default.is_file() else None
+    return None
 
 
 def pointer(path: Path) -> dict:
@@ -75,20 +126,6 @@ def register(name: str, file: str) -> str:
         out.unlink()
     out.write_text(json.dumps({"project_file": str(target)}) + "\n", encoding="utf-8")
     return f"registered {name} -> {target}"
-
-
-def set_default(name: str) -> str:
-    if not NAME.fullmatch(name) or name in ("default", "none"):
-        raise SystemExit(f"progress: {name!r} is not a usable project name")
-    if not (CONFIG_DIR / f"{name}.json").is_file():
-        raise SystemExit(f"progress: no project {name!r} in {CONFIG_DIR}; register it first")
-    out = CONFIG_DIR / "default.json"
-    if out.exists() and not out.is_symlink() and not pointer(out):
-        raise SystemExit(f"progress: {out} is a project file, not a registration; remove it first")
-    if out.is_symlink():
-        out.unlink()
-    out.write_text(json.dumps({"default": name}) + "\n", encoding="utf-8")
-    return f"default project: {name}"
 
 
 def expand(values) -> list[str]:

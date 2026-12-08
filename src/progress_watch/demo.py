@@ -1,13 +1,14 @@
-"""A made-up project on two made-up machines, for `progress --demo` and the README screenshot.
+"""Made-up projects on two made-up machines, for `progress --demo` and the README screenshot.
 
 Nothing is read or connected: a Slurm cluster (A100 and L40S nodes, some GPUs taken by other
-users) and a workstation with two GPUs train an image-model sweep that advances with time.
+users) and a workstation with two GPUs train an image-model sweep that advances with time, and
+the cluster also runs a small evaluation project.
 """
 from __future__ import annotations
 
 import random
 
-from .hosts import Gpu, Host, Node, Task
+from .hosts import Gpu, Host, Node, Proc, Task
 from .project import UnitSpec
 
 PROJECT = {
@@ -23,8 +24,9 @@ PROJECT = {
 }
 SPEC = UnitSpec.parse(PROJECT["units"])
 UNIT_SECONDS = {"resnet18": 140, "vit_small": 260, "convnext_t": 200, "mlp_mixer": 110}
-NODES = [("gpu-a01", "A100", 8, [0, 1, 2, 5, 6, 7]), ("gpu-l02", "L40S", 4, [3])]
+NODES = [("gpu-a01", "A100", 8, [0, 1, 2, 5]), ("gpu-l02", "L40S", 4, [3])]
 CLUSTER_SLOTS = [("gpu-a01", 3), ("gpu-a01", 4), ("gpu-l02", 0), ("gpu-l02", 1)]
+SWEEP, EVAL = ("sweep", "sweep"), ("llmeval", "llm-eval")
 
 
 def hosts(now: float, start: float) -> list[Host]:
@@ -55,8 +57,15 @@ def hosts(now: float, start: float) -> list[Host]:
         if host is cluster:
             node, idx = CLUSTER_SLOTS[j]
             cluster.tasks.append(Task(f"4128{j}_{n_done + j}", f"sweep_{k[0]}", clock_text(el),
-                                      node, "A100" if node == "gpu-a01" else "L40S", 1, [idx]))
-    cluster.nodes = [Node(n, t, total, sorted(set(busy) | {i for nn, i in CLUSTER_SLOTS if nn == n}))
+                                      node, "A100" if node == "gpu-a01" else "L40S", 1, [idx],
+                                      SWEEP))
+    cluster.tasks.append(Task("41377_3", "eval_7b", clock_text(380 + (now - start) % 600),
+                              "gpu-a01", "A100", 2, [6, 7], EVAL))
+    cluster.jobs["eval_7b"] = {"done": 3, "running": 1, "pending": 4, "failed": 0, "cancelled": 0}
+    cluster.job_info["eval_7b"] = {"project": EVAL, "ends": [now - 1500, now - 900, now - 300]}
+    cluster.slurm_now = now
+    cluster.nodes = [Node(n, t, total, sorted(set(busy) | {i for nn, i in CLUSTER_SLOTS if nn == n}
+                                              | ({6, 7} if n == "gpu-a01" else set())))
                      for n, t, total, busy in NODES]
     for model in PROJECT["units"]["expect"]["model"]:
         mk = [k for k in keys if k[0] == model]
@@ -66,8 +75,12 @@ def hosts(now: float, start: float) -> list[Host]:
                                           "pending": max(0, round(len(mk) * 2 / 3) - done - run),
                                           "failed": 1 if model == "mlp_mixer" else 0,
                                           "cancelled": 0}
-    station.gpus = [Gpu("0", "RTX 4090", 96, 17.8, 24.0, [("4121", "python", 17.1)]),
-                    Gpu("1", "RTX 4090", 91, 16.2, 24.0, [("4188", "python", 15.6)])]
+        ends = [u["end"] for k, u in cluster.units.items() if k[0] == model and "end" in u]
+        cluster.job_info[f"sweep_{model}"] = {"project": SWEEP, "ends": ends}
+    station.gpus = [Gpu("0", "RTX 4090", 96, 17.8, 24.0, [Proc("4121", "python", 17.1, True,
+                                                                SWEEP)]),
+                    Gpu("1", "RTX 4090", 91, 16.2, 24.0, [Proc("4188", "python", 15.6, True,
+                                                                SWEEP)])]
     station.n_procs = 2
     return [cluster, station]
 

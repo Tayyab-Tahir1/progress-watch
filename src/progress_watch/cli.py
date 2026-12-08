@@ -11,22 +11,28 @@ import time
 from pathlib import Path
 
 from . import __version__, demo, project
+from .discover import choose, discover
 from .hosts import SELF, Host, connect, disconnect, poller, split_targets, ssh_target
-from .project import CONFIG_DIR, UnitSpec, find_config, pointer, register, set_default
+from .project import (CONFIG_DIR, UnitSpec, find_config, load_hosts, name_key, register,
+                      registered, save_hosts)
 from .transport import MODES, default_mode
 from .view import frame
 
 HELP = f"""\
-progress {__version__}: live, full-screen progress of jobs on one or more machines (read-only).
+progress {__version__}: live progress of your jobs on one or more machines (read-only).
 
 usage:
-  progress --hosts HOST [HOST ...] [--interval SECONDS] [options]
-  progress HOST [HOST ...] [SECONDS]                 short form, same thing
-  progress --demo                                    a made-up example, no connection
-  progress help | --help                             this help
+  progress HOST [HOST ...] [SECONDS]      watch these machines (refresh every SECONDS, default 1)
+  progress                                the same machines as last time
+  progress --demo                         a made-up example, no connection
+  progress help | --help                  this help
 
-  It only reads: nothing is installed on the hosts and nothing in your code changes. Slurm
-  jobs and GPUs are found on their own; a project file (optional, below) adds your runs.
+  Nothing to set up: nothing is installed on the machines and your code does not change.
+  At start it lists the projects it finds and asks which to show (Enter = all):
+    Slurm jobs   grouped by the folder they were submitted from
+    GPU jobs     on machines without Slurm, grouped by the folder they run in
+  Helper folder names (jobs, logs, code, scripts, slurm, ...) are skipped, and "sweep" and
+  "sweep_HPC" count as one project.
 
 hosts (any mix):
   hpc lab                     ssh aliases from ~/.ssh/config
@@ -34,76 +40,64 @@ hosts (any mix):
   "ssh -p 2222 -i ~/key me@box"
                               a full ssh command, quoted, as one host
   self                        this machine, without ssh
-  With no host: the project's hosts, else self.
 
 passwords:
   Before the screen starts, one ssh connection per host is opened in this terminal. A host
   without a saved key asks for its password here, once, one host after another; every
   refresh reuses that connection, and the connections opened here are closed on exit.
-  Runs on macOS, Linux and Windows (Windows 10 or newer, with its built-in OpenSSH client).
-  Remote hosts need bash (Linux or macOS).
+  Runs on macOS, Linux and Windows 10 or newer. Remote machines need bash (Linux, macOS).
 
-what is shown, per host (found automatically):
-  Slurm      your job arrays per job name: done/total bar, running, pending, failed;
-             every running task with its node, GPU type, count and GPU index;
-             every node in use with one cell per GPU: yours, someone else's, or free
-  NVIDIA     load and memory of each GPU, and which processes run on it
-  project    with a project file: an overall bar with ETA, a grid of units (rows x columns),
-             and every running unit with its elapsed time and an estimated bar
+what is shown:
+  PROJECTS   per project: Slurm tasks done/total with an ETA, and what runs on each machine
+  Slurm      job arrays with done/total, running, pending, failed; each running task with
+             its node, GPU type, count and index; each node in use, one cell per GPU
+  GPUs       load and memory of each GPU and which processes (and projects) use it
 
 options:
-  -H, --hosts HOST ...        hosts to watch (see above)
+  -H, --hosts HOST ...        hosts to watch (the same as listing them first)
   -i, --interval SECONDS      redraw every SECONDS (default 1); Slurm is read every 10 s
-  -p, --project NAME|FILE     project file; 'none' turns the project view off
+  -p, --project NAME          show this project without asking ('none': all, no menu)
   -j, --jobs REGEX            only Slurm job names matching REGEX
-      --once                  print one screen and exit
+      --once                  print one screen and exit (no menu: all, or --project)
       --color auto|always|never
       --no-color              same as --color never
       --ssh-mode MODE         auto (default), master or session: how one ssh connection is
                               kept per host. master = ssh ControlMaster (macOS, Linux);
                               session = one ssh kept open (any OS; the Windows default)
-      --list-projects         the registered projects
-      --register NAME FILE    register a project file under NAME
-      --set-default NAME      the project used when no other is found
-      --demo                  a made-up project on made-up machines
+      --demo                  a made-up example on made-up machines
       --version
 
-projects:
-  A project file (JSON) says where a project's result folders are on each host and which
-  file marks a unit as started or done. Found by --project NAME|FILE, else progress.json in
-  the current folder or a parent, else the default project. Format:
+optional, a grid of runs:
+  A project file (progress.json) can add a grid of every run with an ETA. It says where
+  the runs are saved and which file means a run is done. Format:
   https://github.com/Tayyab-Tahir1/progress-watch#project-file
-    progress --register sweep /path/to/progress.json
-    progress --set-default sweep
-  Registrations are kept in {CONFIG_DIR}.
+  It is used when you run progress in its folder, or for a project of the same name once
+  registered with
+    progress --register NAME /path/to/progress.json
+      --list-projects         the registered project files
 
 examples:
-  progress --hosts hpc lab --interval 1
   progress hpc lab 1
-  progress --hosts self --project none
+  progress
+  progress hpc --project sweep
+  progress self
   progress --hosts "ssh -p 2222 me@10.0.0.5" hpc
-  progress --demo
 
 keys: Ctrl-C quits.
 """
 
 
 def list_projects() -> str:
-    CONFIG_DIR = project.CONFIG_DIR                  # read now, so tests can move it
-    if not CONFIG_DIR.is_dir():
-        return f"no projects registered ({CONFIG_DIR} does not exist)"
+    files = registered()
     rows = []
-    for f in sorted(CONFIG_DIR.glob("*.json")):
-        ref = pointer(f)
-        target = (os.readlink(f) if f.is_symlink() else ref.get("project_file")
-                  or (f"{ref['default']}.json" if "default" in ref else ""))
+    for name, path in files.items():
         try:
-            title = "" if "default" in ref else json.loads(
-                Path(ref.get("project_file", f)).read_text(encoding="utf-8")).get("title", "")
+            title = json.loads(path.read_text(encoding="utf-8")).get("title", "")
         except (OSError, ValueError, AttributeError):
             title = "(unreadable)"
-        rows.append(f"  {f.stem:<12} {title}" + (f"\n  {'':<12} -> {target}" if target else ""))
-    return f"projects in {CONFIG_DIR}:\n" + ("\n".join(rows) or "  (none)")
+        rows.append(f"  {name:<12} {title}\n  {'':<12} -> {path}")
+    return (f"project files registered in {project.CONFIG_DIR}:\n" + ("\n".join(rows) or "  (none)")
+            + "\n(projects of running jobs are found on their own and need no file)")
 
 
 def setup_console() -> None:
@@ -142,14 +136,15 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--ssh-mode", choices=MODES, default="auto")
     ap.add_argument("--list-projects", action="store_true")
     ap.add_argument("--register", nargs=2, metavar=("NAME", "FILE"))
-    ap.add_argument("--set-default", metavar="NAME")
     ap.add_argument("--demo", action="store_true")
     ap.add_argument("--version", action="store_true")
     ap.add_argument("-h", "--help", action="store_true")
     return ap
 
 
-def build(args: argparse.Namespace) -> tuple[list[Host], UnitSpec | None, str, float, str | None]:
+def build(args: argparse.Namespace) -> tuple[list[Host], float, tuple | None, list[str]]:
+    """Hosts, refresh interval, the project file asked for (or in this folder), and the hosts
+    given on the command line (to remember)."""
     words = split_targets(args.targets)
     interval = 1.0
     if words and re.fullmatch(r"\d+(\.\d+)?", words[-1]):
@@ -159,20 +154,73 @@ def build(args: argparse.Namespace) -> tuple[list[Host], UnitSpec | None, str, f
     if interval <= 0:
         raise SystemExit("progress: --interval must be above 0")
     found = find_config(args.project, Path.cwd())
-    try:
-        cfg = json.loads(found[0].read_text(encoding="utf-8")) if found else {}
-    except ValueError as e:
-        raise SystemExit(f"progress: {found[0]} is not valid JSON ({e})") from None
-    hcfg = cfg.get("hosts", {})
-    aliases = split_targets(args.hosts) + words or list(hcfg) or [SELF]
+    given = split_targets(args.hosts) + words
+    aliases = given or list(read_file(found).get("hosts", {})) or load_hosts() or [SELF]
     mode = default_mode() if args.ssh_mode == "auto" else args.ssh_mode
-    hosts = [Host(a, hcfg.get(a, {}).get("label", "this machine" if a == SELF else
-                                         ssh_target(a)[-1][:20]),
-                  hcfg.get(a, {}).get("dir"), hcfg.get(a, {}).get("workers"), mode=mode)
+    hosts = [Host(a, "this machine" if a == SELF else ssh_target(a)[-1], mode=mode)
              for a in aliases]
+    return hosts, interval, found, given
+
+
+def read_file(found: tuple | None) -> dict:
+    if not found:
+        return {}
+    try:
+        return json.loads(found[0].read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"progress: cannot read {found[0]} ({e})") from None
+
+
+def pick(args: argparse.Namespace, projects: list, hosts: list[Host], found: tuple | None,
+         interactive: bool) -> set | None:
+    """The projects to show: --project, a progress.json here, the menu, or all (None).
+    A project file whose name matches no project found shows everything (with its grid)."""
+    if args.project == "none":
+        return None
+    if found:
+        key = name_key(found[1])
+        return {key} if any(p.key == key for p in projects) else None
+    if args.project:
+        key = name_key(args.project)
+        if any(p.key == key for p in projects):
+            return {key}
+        names = ", ".join(p.name for p in projects) or "none"
+        raise SystemExit(f"progress: no project {args.project!r} on these hosts (found: {names})")
+    if interactive and sum(1 for p in projects if p.hosts) > 1:
+        return choose([p for p in projects if p.hosts], hosts)
+    return None
+
+
+def use_file(hosts: list[Host], path: Path, args) -> tuple:
+    """A chosen project with a project file: its run grid, folders, labels and title."""
+    cfg = read_file((path, ""))
+    for h in hosts:
+        hc = cfg.get("hosts", {}).get(h.alias, {})
+        h.folder, h.workers = hc.get("dir"), hc.get("workers")
+        h.label = hc.get("label", h.label)
     spec = UnitSpec.parse(cfg["units"]) if "units" in cfg else None
-    title = cfg.get("title", "progress") + (f"  [{found[1]}]" if found else "")
-    return hosts, spec, title, interval, args.jobs or cfg.get("jobs")
+    return spec, cfg.get("title"), args.jobs or cfg.get("jobs")
+
+
+def first_poll(hosts: list[Host], jobs: str | None, interval: float) -> dict:
+    """One read of every host, together, to find the projects before anything is drawn.
+    Waits up to 60 s; a slower host's thread is returned so its later polls wait for it."""
+    print(f"reading {', '.join(h.label for h in hosts)} …", flush=True)
+    threads = {h.alias: threading.Thread(target=poller, args=(h, None, jobs, interval,
+                                                              threading.Event()),
+                                         kwargs={"once": True}, daemon=True) for h in hosts}
+    for th in threads.values():
+        th.start()
+    deadline = time.time() + 60
+    for th in threads.values():
+        th.join(max(0.0, deadline - time.time()))
+    return threads
+
+
+def after(first: threading.Thread, *args) -> None:
+    """The regular polls of a host, once its first read is over (never two at a time)."""
+    first.join()
+    poller(*args)
 
 
 def screen(draw, interval: float) -> None:
@@ -209,11 +257,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.list_projects:
         print(list_projects())
         return 0
-    if args.register or args.set_default:
-        if args.register:
-            print(register(*args.register))
-        if args.set_default:
-            print(set_default(args.set_default))
+    if args.register:
+        print(register(*args.register))
         return 0
     color = {"always": True, "never": False}.get("never" if args.no_color else args.color,
                                                  sys.stdout.isatty())
@@ -226,21 +271,37 @@ def main(argv: list[str] | None = None) -> int:
         else:
             screen(draw, interval)
         return 0
-    hosts, spec, title, interval, jobs = build(args)
+    hosts, interval, found, given = build(args)
+    if given:
+        save_hosts(given)                              # `progress` alone reuses them next time
     stop = threading.Event()
     try:
         live = [h for h in hosts if connect(h)]        # passwords, one host after another
+        first = first_poll(live, args.jobs, interval)
+        files = registered()
+        if found:
+            files[found[1]] = found[0]
+        projects = discover(hosts, files)
+        selected = pick(args, projects, hosts, found,
+                        sys.stdin.isatty() and sys.stdout.isatty() and not args.once)
+        spec, title, jobs = None, None, args.jobs
+        chosen = [p for p in projects if selected is not None and p.key in selected]
+        grid = found[0] if found else chosen[0].file if len(chosen) == 1 else None
+        if grid:
+            spec, title, jobs = use_file(hosts, grid, args)
+        title = "progress · " + (title or (", ".join(p.name for p in chosen) if chosen
+                                           else "all projects"))
+        draw = lambda c: frame(hosts, spec, title, interval, c, selected, files)  # noqa: E731
         if args.once:
             for h in live:
-                poller(h, spec, jobs, interval, stop, once=True)
-            print(frame(hosts, spec, title, interval, color))
+                after(first[h.alias], h, spec, jobs, interval, stop, True)
+            print(draw(color))
             return 0
         for h in live:
-            threading.Thread(target=poller, args=(h, spec, jobs, interval, stop),
+            threading.Thread(target=after, args=(first[h.alias], h, spec, jobs, interval, stop),
                              daemon=True).start()
-        screen(lambda: frame(hosts, spec, title, interval,
-                             color if args.color != "auto" or args.no_color else True), interval)
-    except KeyboardInterrupt:                          # Ctrl-C at a password prompt
+        screen(lambda: draw(color if args.color != "auto" or args.no_color else True), interval)
+    except KeyboardInterrupt:                          # Ctrl-C at a password prompt or the menu
         print()
         return 130
     finally:

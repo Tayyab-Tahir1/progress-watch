@@ -40,8 +40,8 @@ def test_ssh_targets_and_argument_splitting():
 def test_flags_and_short_form_give_the_same_hosts():
     a = cli.parser().parse_known_args(["--hosts", "hpc", "lab", "--interval", "2", "-p", "none"])[0]
     b = cli.parser().parse_known_args(["hpc lab", "2", "-p", "none"])[0]
-    ha, _, _, ia, _ = cli.build(a)
-    hb, _, _, ib, _ = cli.build(b)
+    ha, ia, _, _ = cli.build(a)
+    hb, ib, _, _ = cli.build(b)
     assert [h.alias for h in ha] == [h.alias for h in hb] == ["hpc", "lab"] and ia == ib == 2.0
     c = cli.parser().parse_known_args(["-H", "ssh -p 2 me@b", "self", "-p", "none"])[0]
     assert [h.alias for h in cli.build(c)[0]] == ["ssh -p 2 me@b", "self"]
@@ -70,18 +70,13 @@ def test_config_lookup_names_and_registration(tmp_path, monkeypatch):
     sub.mkdir(parents=True)
     assert PR.find_config(None, sub) == (tmp_path / "progress.json", tmp_path.name)
     assert PR.find_config("none", sub) is None
-    cfg = tmp_path / "cfg"
-    monkeypatch.setattr(PR, "CONFIG_DIR", cfg)
-    with pytest.raises(SystemExit):
-        PR.find_config("missing", sub)
-    with pytest.raises(SystemExit):
-        PR.set_default("sweep")                        # not registered yet
+    cfg = PR.CONFIG_DIR
+    assert PR.find_config("missing", sub) is None      # may be a project found on the hosts
     PR.register("sweep", str(tmp_path / "progress.json"))
-    PR.set_default("sweep")
     assert json.loads((cfg / "sweep.json").read_text()) == {
         "project_file": str((tmp_path / "progress.json").resolve())}
-    assert PR.find_config("sweep", sub)[1] == "sweep"
-    assert PR.find_config(None, tmp_path.parent) == ((tmp_path / "progress.json").resolve(), "sweep")
+    assert PR.find_config("sweep", sub) == ((tmp_path / "progress.json").resolve(), "sweep")
+    assert PR.registered() == {"sweep": (tmp_path / "progress.json").resolve()}
     with pytest.raises(SystemExit):
         PR.register("default", str(tmp_path / "progress.json"))
     (cfg / "real.json").write_text('{"title": "a project file, not a pointer"}')
@@ -91,23 +86,34 @@ def test_config_lookup_names_and_registration(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlinks need extra rights on Windows")
-def test_symlinked_registrations_still_work(tmp_path, monkeypatch):
-    cfg = tmp_path / "cfg"
+def test_symlinked_registrations_still_work(tmp_path):
+    cfg = PR.CONFIG_DIR
     cfg.mkdir()
-    monkeypatch.setattr(PR, "CONFIG_DIR", cfg)
     (tmp_path / "p.json").write_text("{}")
     os.symlink(tmp_path / "p.json", cfg / "sweep.json")
-    os.symlink("sweep.json", cfg / "default.json")
-    assert PR.find_config(None, tmp_path)[1] == "sweep"
-    PR.set_default("sweep")                            # replaces the symlink with a pointer
-    assert PR.find_config(None, tmp_path) == (cfg / "sweep.json", "sweep")
-    PR.register("other", str(tmp_path / "p.json"))
-    (cfg / "default.json").unlink()
-    os.symlink("other.json", cfg / "default.json")     # a hand-made link to a registration
-    assert PR.find_config(None, tmp_path) == ((tmp_path / "p.json").resolve(), "other")
+    os.symlink("sweep.json", cfg / "default.json")     # an old default: left out of the list
+    assert PR.find_config("sweep", tmp_path) == (cfg / "sweep.json", "sweep")
+    assert list(PR.registered()) == ["sweep"]
     for bad in ("none", "default", "../x"):
         with pytest.raises(SystemExit):
-            PR.set_default(bad)
+            PR.register(bad, str(tmp_path / "p.json"))
+
+
+def test_folder_names_give_projects():
+    assert PR.dir_project("/home/me/sweep/jobstats") == ("sweep", "sweep")
+    assert PR.dir_project("/gpfs/home/me/Image_Sweep_HPC/code/slurm") == ("imagesweep",
+                                                                         "Image_Sweep_HPC")
+    assert PR.dir_project("C:\\Users\\me\\image-sweep\\scripts") == ("imagesweep", "image-sweep")
+    assert PR.dir_project("/runs") == ("runs", "runs")
+    assert PR.name_key("HPC") == "hpc"                 # a name that is only a suffix stays
+
+
+def test_last_hosts_are_remembered(capsys):
+    assert PR.load_hosts() == []
+    PR.save_hosts(["hpc", "ssh -p 2 me@b"])
+    assert PR.load_hosts() == ["hpc", "ssh -p 2 me@b"]
+    args = cli.parser().parse_known_args(["-p", "none"])[0]
+    assert [h.alias for h in cli.build(args)[0]] == ["hpc", "ssh -p 2 me@b"]
 
 
 # ── Slurm ───────────────────────────────────────────────────────────────────────
@@ -116,10 +122,40 @@ def test_slurm_accounting():
                        "10_[2-3%2]|sweep_x|PENDING", "10_[6-7]|sweep_x|CANCELLED by 5",
                        "11|other|COMPLETED"])
     squeue = "\n".join(["10_2|sweep_x|RUNNING|1:00|gpu-l02|12", "10_3|sweep_x|PENDING|0:00|(Resources)|10"])
-    jobs, running = H.parse_slurm(squeue, sacct, "^sweep_")
+    jobs, running, info = H.parse_slurm(squeue, sacct, "^sweep_")
     assert jobs == {"sweep_x": {"done": 1, "running": 1, "pending": 1, "failed": 1, "cancelled": 2}}
     assert running == [("10_2", "sweep_x", "1:00", "gpu-l02", "12")]
+    assert info["sweep_x"]["project"] == ("", "")      # old Slurm: no WorkDir
     assert "other" in H.parse_slurm(squeue, sacct, None)[0]
+
+
+def test_slurm_jobs_get_projects_from_their_folders():
+    sacct = "\n".join(["10_0|sweep_x|COMPLETED|/home/me/sweep/jobs|2026-01-01T10:00:00",
+                       "10_1|sweep_x|COMPLETED|/home/me/sweep/jobs|2026-01-01T10:10:00",
+                       "11|eval|RUNNING|/home/me/other|Unknown"])
+    squeue = "10_2|sweep_x|RUNNING|1:00|gpu-a01|12|/home/me/sweep/jobs"
+    jobs, running, info = H.parse_slurm(squeue, sacct, None)
+    assert info["sweep_x"]["project"] == ("sweep", "sweep") and len(info["sweep_x"]["ends"]) == 2
+    assert info["eval"]["project"] == ("other", "other") and info["eval"]["ends"] == []
+    tasks = H.make_tasks(running, {}, [], info)
+    assert tasks[0].project == ("sweep", "sweep")
+
+
+def test_two_projects_with_the_same_job_name_stay_apart():
+    sacct = "\n".join(["10_0|train|COMPLETED|/home/me/alpha|2026-01-01T10:00:00",
+                       "11_0|train|COMPLETED|/home/me/beta/jobs|2026-01-01T10:05:00"])
+    squeue = "\n".join(["10_1|train|RUNNING|1:00|n1|10|/home/me/alpha",
+                        "11_1|train|PENDING|0:00||11|/home/me/beta/jobs"])
+    jobs, running, info = H.parse_slurm(squeue, sacct, None)
+    assert jobs["train (alpha)"] == {"done": 1, "running": 1, "pending": 0, "failed": 0,
+                                     "cancelled": 0}
+    assert jobs["train (beta)"]["pending"] == 1 and info["train (beta)"]["project"][0] == "beta"
+    assert running == [("10_1", "train (alpha)", "1:00", "n1", "10")]
+
+
+def test_slurm_node_lists():
+    assert H.node_names("gpu[01-02,05],cpu1") == ["gpu01", "gpu02", "gpu05", "cpu1"]
+    assert H.node_names("gpu-a01") == ["gpu-a01"] and H.node_names("") == []
 
 
 def test_slurm_gpu_allocation_and_nodes():
@@ -151,12 +187,25 @@ def test_nvidia_smi_processes_per_gpu():
             "#PROCS 2\n")
     gpus, procs = H.parse_gpus(text)
     assert procs == 2 and [g.index for g in gpus] == ["0", "1"] and gpus[0].name == "RTX 4090"
-    assert [(pid, name) for pid, name, _ in gpus[0].procs] == [("4121", "python"),
-                                                              ("4188", "python3")]
+    assert [(x.pid, x.name) for x in gpus[0].procs] == [("4121", "python"), ("4188", "python3")]
     assert gpus[1].procs == []
     h = H.Host("box", "box", gpu=True, gpus=gpus, n_procs=procs, polled=time.time())
     out = plain(V.frame([h], None, "t", 1.0, color=False))
     assert "python, python3" in out and "idle" in out
+
+
+def test_gpu_processes_get_owner_age_and_project():
+    text = ("0, GPU-aaa, NVIDIA A100-SXM4-80GB, 97, 18000, 81920\n#APPS\n"
+            "GPU-aaa, 4121, 17000\nGPU-aaa, 5000, 900\n#PS\n"
+            " 4121  1000 python\n 5000  1001 python\n"
+            "#CWD\n4121 /home/me/sweep/code\n5000 \n#ME 1000\n#PROCS 1\n")
+    gpus, procs = H.parse_gpus(text)
+    a, b = gpus[0].procs
+    assert (a.mine, a.project) == (True, ("sweep", "sweep"))
+    assert (b.mine, b.project) == (False, ("", ""))
+    h = H.Host("box", "box", gpu=True, gpus=gpus, n_procs=procs, polled=time.time())
+    out = plain(V.frame([h], None, "t", 1.0, color=False))
+    assert "python (sweep), 1 other" in out and "PROJECTS" in out and "box: 1 on GPU" in out
 
 
 # ── the self host, end to end ───────────────────────────────────────────────────

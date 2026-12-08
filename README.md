@@ -1,6 +1,6 @@
 # progress-watch
 
-`progress` gives a live, full-screen view of your jobs on several machines at once: Slurm clusters, GPU workstations and the machine you are on. Each host is reached over one ssh connection.
+`progress` gives a live, full-screen view of your jobs on several machines at once: Slurm clusters, GPU workstations and the machine you are on. It finds your projects by itself, so there is nothing to set up and nothing to add to your code. Each host is reached over one ssh connection.
 
 - It is **read-only**: it never submits, cancels or changes anything.
 - It runs on **macOS, Linux and Windows**.
@@ -12,20 +12,45 @@
 
 ## Install
 
+You need Python 3.9 or newer and an installer for command-line tools: **pipx** or **uv**.
+
+**Ubuntu or Debian.** Recent Ubuntu blocks a plain `pip install` outside a virtual environment, so install pipx from apt first:
+
 ```
-pipx install progress-watch        # or: uv tool install progress-watch
+sudo apt install pipx
+pipx ensurepath                  # then open a new terminal
+pipx install progress-watch
 ```
 
-On Windows, `pipx` or `uv` must be installed first (`pip install pipx`, or uv from its website); the commands then work in PowerShell, Windows Terminal or cmd.
+**macOS:**
+
+```
+brew install pipx && pipx ensurepath
+pipx install progress-watch
+```
+
+**Windows** (PowerShell, Windows Terminal or cmd):
+
+```
+py -m pip install --user pipx
+py -m pipx ensurepath            # then open a new terminal
+pipx install progress-watch
+```
+
+**With uv, on any OS:** `uv tool install progress-watch`, or `uvx progress-watch hpc gpu-box` to run it without installing.
+
+**The newest code from GitHub:** `pipx install git+https://github.com/Tayyab-Tahir1/progress-watch`
 
 This installs two commands, `progress` and `progress-watch`, which do the same thing. Use `progress-watch` on machines where another `progress` command already exists; many Linux systems ship an unrelated copy viewer with that name.
 
 ## Use
 
 ```
-progress --hosts hpc gpu-box --interval 1     # short form: progress hpc gpu-box 1
-progress --hosts self                         # this machine, without ssh
-progress --demo                               # the made-up example from the screenshot
+progress hpc gpu-box          # watch these machines, refreshed every second
+progress hpc gpu-box 5        # refreshed every 5 seconds
+progress                      # the same machines as last time
+progress self                 # this machine, without ssh
+progress --demo               # the made-up example from the screenshot
 progress --help
 ```
 
@@ -41,23 +66,45 @@ Ctrl-C quits.
 | `self` | This machine, without ssh |
 
 **Passwords.**
-- Before the screen starts, `progress` opens one ssh connection per host (ssh ControlMaster) in your terminal.
+- Before the screen starts, `progress` opens one ssh connection per host in your terminal.
 - A host without a saved key asks for its password there, once, one host after another.
 - Every refresh reuses that connection.
 - The connections it opened are closed when you quit.
 
+## Projects are found on their own
+
+You train or submit jobs as usual: no tqdm, no extra code, no configuration. `progress` works out which project each job belongs to from the folder it runs in:
+
+- **Slurm jobs:** the folder they were submitted from;
+- **GPU processes** on machines without Slurm: the folder they run in.
+
+When there is more than one project, it asks which to show:
+
+```
+Projects on hpc, gpu-box:
+   1  sweep      hpc: 4 running, 40 pending, 76 done · gpu-box: 2 on GPUs
+   2  llm-eval   hpc: 1 running, 4 pending, 3 done
+Show which? A number, several like 1,3, or Enter for all:
+```
+
+**Naming rules:**
+- **Helper folders are skipped.** A job started in `~/sweep/jobs` belongs to `sweep`; `code`, `scripts`, `slurm` and `logs` are skipped the same way.
+- **Copies merge.** Names are compared without case, punctuation or a trailing `hpc`, `cluster`, `remote`, `server` or `gpu`. So `Sweep_HPC` on the cluster and `sweep` on a workstation are one project.
+
+**Skipping the question:**
+- `--project NAME` shows one project without asking.
+- `--project none` shows everything.
+
 ## How it works
 
-You do not add anything to your code, and nothing is installed on the hosts.
+Nothing is installed on the hosts.
 
-1. **Connect.** `progress` opens one ssh connection per host, using the ssh client already on your computer. Passwords are typed here, once per host.
+1. **Connect.** `progress` opens one ssh connection per host, using the ssh client already on your computer.
 2. **Look around.** On each host it checks whether Slurm (`squeue`) and NVIDIA GPUs (`nvidia-smi`) are present.
 3. **Poll.** Every refresh it sends a few short read-only shell commands over that connection and draws what comes back:
    - `squeue`, `sacct`, `scontrol` and `sinfo` for Slurm;
-   - `nvidia-smi` for the GPUs;
-   - `find` for your result folders, if you have a project file.
-
-The Slurm and GPU sections need no setup at all. Only the optional **project view**, a grid of your runs, needs a small JSON file that says where the result folders are and which file means "done" ([Project file](#project-file)). Your training code already writes those files; it does not need to know about `progress`.
+   - `nvidia-smi`, `ps` and each process's working folder for the GPUs;
+   - `find` for your result folders, if you use a project file.
 
 **Operating systems.**
 - **Your computer** can be macOS, Linux or Windows 10 or newer. Windows has an OpenSSH client built in; if `ssh` is missing, add "OpenSSH Client" under Settings > Optional features.
@@ -75,7 +122,7 @@ The Slurm and GPU sections need no setup at all. Only the optional **project vie
 
 ## What it shows
 
-It checks each host by itself and shows what it finds:
+**PROJECTS:** one line per project, with its Slurm tasks done out of the total, an ETA from the recent completion rate, and what runs on each machine.
 
 **Slurm** (it needs `squeue`, `sacct`, `scontrol` and `sinfo`):
 - your job arrays from the last 48 hours, by job name, with a done/total bar and the running, pending and failed counts;
@@ -86,25 +133,22 @@ The Slurm data is read every 10 s.
 
 **NVIDIA GPUs** (it needs `nvidia-smi`):
 - the load and memory of each GPU;
-- the processes running on each GPU.
+- the processes on each GPU: yours with their project, the rest counted as other.
 
 The GPU data is read every 2 s.
 
-**A project** (optional, see below) adds:
-- an overall bar with the time elapsed, the ETA and the rate;
-- a grid of your runs, as rows × columns of done/total;
-- every running unit, with its machine, elapsed time and an estimated bar.
+When you choose projects, the Slurm and GPU sections show only theirs.
 
-## Project file
+## Project file (optional): a grid of every run
 
-A project file tells `progress` where your runs are on each host, and which file shows that a run (a *unit*) has started or finished.
+Without any file you see your jobs, tasks and GPUs per project. A project file adds a grid of every run (a *unit*) with an overall bar and an ETA. It is a description, not code. It says where the runs are saved on each host, and which file shows that a run has started or finished.
 
-**Where it is found:**
-1. `--project NAME|FILE` (`none` turns the project view off);
-2. otherwise `progress.json` in the current folder or a parent folder;
-3. otherwise `~/.config/progress/default.json`.
+**When it is used:**
+- **In its own folder.** It is used when you run `progress` in the folder that holds a `progress.json` (or in a folder below it).
+- **Registered under a name.** Once registered (see the end of this section), it is used whenever that project is chosen.
+- **By path.** `--project /path/to/progress.json` uses it directly.
 
-`progress --list-projects` shows the registered projects.
+`progress --list-projects` shows the registered files.
 
 ```json
 {
@@ -165,11 +209,10 @@ Each entry in `states` uses these keys:
 | `elapsed_before` | A JSON path in the file giving the seconds already spent before the file was written. It dates the unit's start. |
 | `dir: true` | The state holds when the unit folder exists |
 
-**Registering a project and making it the default** (the same on every OS):
+**Registering a project file** (the same on every OS). Use the project's name, as `progress` finds it, as NAME:
 
 ```
 progress --register NAME /path/to/progress.json
-progress --set-default NAME
 ```
 
 The registrations are small files in `~/.config/progress` (on Windows `%USERPROFILE%\.config\progress`; `$XDG_CONFIG_HOME/progress` when that is set). Each one points to your project file, so edits to the project file are picked up. Symlinks placed there by hand also work.
@@ -183,6 +226,7 @@ The registrations are small files in `~/.config/progress` (on Windows `%USERPROF
   - the Slurm tools or `nvidia-smi` for those sections.
 - **Remote hosts run no Python.**
 - **Load on the hosts.** Each refresh runs one short listing per host. The Slurm queries run every 10 s, so the scheduler is spared even at `--interval 1`.
+- **Remembered hosts.** The last hosts you gave are kept in `last-hosts.txt` in the same folder as the registrations.
 
 ## Development
 

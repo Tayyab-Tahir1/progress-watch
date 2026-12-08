@@ -12,9 +12,9 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .project import UnitSpec, expand, jpath
-from .transport import (SELF, connect, default_mode, disconnect, run, split_targets,  # noqa: F401
-                        ssh_target)
+from .project import UnitSpec, dir_project, expand, jpath
+from .transport import (SELF, connect, default_mode, disconnect, run, split_command,  # noqa: F401
+                        split_targets, ssh_target)
 
 SLURM_EVERY, GPU_EVERY, SACCT_HOURS = 10.0, 2.0, 48
 FAILED = ("FAILED", "TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL", "PREEMPTED", "BOOT_FAIL", "DEADLINE")
@@ -26,13 +26,24 @@ def short_gpu(name: str) -> str:
 
 
 @dataclass
+class Proc:
+    """A process on a GPU."""
+
+    pid: str
+    name: str
+    mem_gb: float
+    mine: bool = True                                  # started by you (same uid)
+    project: tuple = ("", "")                          # (key, name) from its folder
+
+
+@dataclass
 class Gpu:
     index: str
     name: str
     util: int
     used_gb: float
     total_gb: float
-    procs: list = field(default_factory=list)          # (pid, command, memory GB)
+    procs: list = field(default_factory=list)          # Proc
 
 
 @dataclass
@@ -46,6 +57,7 @@ class Task:
     gpu_type: str = ""
     gpu_count: int = 0
     gpu_idx: list = field(default_factory=list)
+    project: tuple = ("", "")
 
 
 @dataclass
@@ -72,7 +84,9 @@ class Host:
     now: float = 0.0
     polled: float = 0.0
     error: str = ""
-    jobs: dict = field(default_factory=dict)
+    jobs: dict = field(default_factory=dict)           # job name -> task counts by state
+    job_info: dict = field(default_factory=dict)       # job name -> {project, ends}
+    slurm_now: float = 0.0                             # the cluster's clock, as `ends`
     tasks: list = field(default_factory=list)
     nodes: list = field(default_factory=list)
     gpus: list = field(default_factory=list)
@@ -233,39 +247,74 @@ def parse_gres(text: str) -> tuple[str, int, list[int]]:
     return (m.group(1) or "", int(m.group(2)), _idx(m.group(3) or "")) if m else ("", 0, [])
 
 
-def parse_slurm(squeue: str, sacct: str, pattern: str | None) -> tuple[dict, list]:
-    """Per job name: task counts by state; running tasks as (task, name, elapsed, node, jobid)."""
-    tasks, running = {}, []
+def slurm_time(text: str) -> float | None:
+    """'2026-12-08T14:43:16' (the cluster's local time) -> seconds, or None."""
+    try:
+        return time.mktime(time.strptime(text.strip(), "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        return None
+
+
+def parse_slurm(squeue: str, sacct: str, pattern: str | None) -> tuple[dict, list, dict]:
+    """Per job name: task counts by state, and {project, ends} (the project from the folder
+    the job was submitted from; ends = completion times); running tasks as
+    (task, name, elapsed, node, jobid)."""
+    tasks, running, ends, none = {}, [], {}, ("", "")
     for line in sacct.splitlines():
         p = line.split("|")
         if len(p) < 3 or "." in p[0]:
             continue
         jid, name, state = p[0], p[1], (p[2].split() or ["?"])[0]
+        proj = dir_project(p[3]) if len(p) >= 5 and p[3] else none
         if state == "PENDING":
             continue                                   # squeue lists pending tasks one by one
         base, _, idx = jid.partition("_")
         for t in (_brackets(idx) if idx else [""]):
-            tasks[f"{base}_{t}"] = (name, state)
+            tasks[f"{base}_{t}"] = (name, state, proj)
+        end = slurm_time(p[4]) if len(p) >= 5 and state == "COMPLETED" else None
+        if end:
+            ends.setdefault((name, proj), []).append(end)
     for line in squeue.splitlines():
         p = line.split("|")
         if len(p) < 5:
             continue
         jid, name, state, elapsed, node = p[:5]
-        tasks[jid if "_" in jid else f"{jid}_"] = (name, state)
+        key = jid if "_" in jid else f"{jid}_"
+        proj = dir_project(p[6]) if len(p) > 6 and p[6] else tasks.get(key, ("", "", none))[2]
+        tasks[key] = (name, state, proj)
         if state == "RUNNING":
-            running.append((jid, name, elapsed, node, p[5] if len(p) > 5 else jid))
-    jobs = {}
-    for name, state in tasks.values():
+            running.append((jid, name, elapsed, node, p[5] if len(p) > 5 else jid, proj))
+    # one entry per job name, or per (name, project) where projects share a job name
+    shared = {n for n in {t[0] for t in tasks.values()}
+              if len({t[2] for t in tasks.values() if t[0] == n}) > 1}
+    label = lambda n, proj: f"{n} ({proj[1] or '?'})" if n in shared else n   # noqa: E731
+    jobs, info = {}, {}
+    for name, state, proj in tasks.values():
         if pattern and not re.search(pattern, name):
             continue
-        c = jobs.setdefault(name, {"done": 0, "running": 0, "pending": 0, "failed": 0,
-                                   "cancelled": 0})
+        info[label(name, proj)] = {"project": proj, "ends": ends.get((name, proj), [])}
+        c = jobs.setdefault(label(name, proj), {"done": 0, "running": 0, "pending": 0,
+                                                "failed": 0, "cancelled": 0})
         key = ("done" if state == "COMPLETED" else "running" if state in ("RUNNING", "COMPLETING")
                else "pending" if state in ("PENDING", "CONFIGURING", "REQUEUED")
                else "failed" if state in FAILED else "cancelled" if state.startswith("CANCEL")
                else "pending")
         c[key] += 1
-    return jobs, [r for r in running if not pattern or re.search(pattern, r[1])]
+    return jobs, [(r[0], label(r[1], r[5]), *r[2:5]) for r in running
+                  if not pattern or re.search(pattern, r[1])], info
+
+
+def node_names(text: str) -> list[str]:
+    """'gpu[01-02,05],cpu1' -> ['gpu01', 'gpu02', 'gpu05', 'cpu1'] (Slurm's short node lists)."""
+    out = []
+    for prefix, inside, plain in re.findall(r"([^,\[]+)\[([^\]]*)\]|([^,\[\]]+)", text or ""):
+        if plain:
+            out.append(plain)
+            continue
+        for part in inside.split(","):
+            a, _, b = part.partition("-")
+            out += [f"{prefix}{i:0{len(a)}d}" for i in range(int(a), int(b or a) + 1)]
+    return out
 
 
 def parse_alloc(text: str) -> dict:
@@ -295,11 +344,13 @@ def parse_nodes(text: str) -> list[Node]:
     return list(nodes.values())
 
 
-def make_tasks(running: list, alloc: dict, nodes: list[Node]) -> list[Task]:
+def make_tasks(running: list, alloc: dict, nodes: list[Node], info: dict | None = None
+               ) -> list[Task]:
     types = {n.name: n.gpu_type for n in nodes}
     out = []
     for task, name, elapsed, node, jobid in running:
-        t = Task(task, name, elapsed, node)
+        t = Task(task, name, elapsed, node,
+                 project=(info or {}).get(name, {}).get("project", ("", "")))
         for n, gres in alloc.get(jobid, []):
             gtype, count, idx = parse_gres(gres)
             t.gpu_type = gtype or types.get(n, "GPU")
@@ -311,21 +362,25 @@ def make_tasks(running: list, alloc: dict, nodes: list[Node]) -> list[Task]:
 
 def poll_slurm(h: Host, pattern: str | None) -> None:
     since = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - SACCT_HOURS * 3600))
-    out = run(h, "squeue -u $USER -h -r -o '%i|%j|%T|%M|%N|%A'; echo '#SACCT'; "
-                 f"sacct -u $USER -X -n -P -S {since} -o JobID,JobName,State 2>/dev/null; "
+    fields = "JobID,JobName,State,WorkDir,End"
+    out = run(h, "squeue -u $USER -h -r -o '%i|%j|%T|%M|%N|%A|%Z'; echo '#SACCT'; "
+                 f"sacct -u $USER -X -n -P -S {since} -o {fields} 2>/dev/null "
+                 f"|| sacct -u $USER -X -n -P -S {since} -o JobID,JobName,State 2>/dev/null; "
                  "echo '#ALLOC'; for j in $(squeue -u $USER -h -t R -o %A); do echo \"#JOB $j\"; "
                  "scontrol -d show job $j 2>/dev/null | grep 'GRES='; done; echo '#NODES'; "
                  "n=$(squeue -u $USER -h -t R -o %N | sort -u | paste -sd, -); "
                  "[ -n \"$n\" ] && sinfo -N -h -n \"$n\" -O 'NodeList:40,Gres:80,GresUsed:120' "
-                 "2>/dev/null; true")
+                 "2>/dev/null; echo \"#NOW $(date +%Y-%m-%dT%H:%M:%S)\"")
+    out, _, now = out.partition("#NOW")
     sq, _, rest = out.partition("#SACCT")
     sa, _, rest = rest.partition("#ALLOC")
     al, _, nd = rest.partition("#NODES")
-    jobs, running = parse_slurm(sq, sa, pattern)
+    jobs, running, info = parse_slurm(sq, sa, pattern)
     nodes = parse_nodes(nd)
-    tasks = make_tasks(running, parse_alloc(al), nodes)
+    tasks = make_tasks(running, parse_alloc(al), nodes, info)
     with h.lock:
-        h.jobs, h.tasks, h.nodes = jobs, tasks, nodes
+        h.jobs, h.job_info, h.tasks, h.nodes = jobs, info, tasks, nodes
+        h.slurm_now = slurm_time(now) or 0.0         # no clock: no ETA rather than a wrong one
 
 
 # ── NVIDIA GPUs (ssh hosts and self) ────────────────────────────────────────────
@@ -335,32 +390,57 @@ GPU_QUERY = (
     "nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader,nounits "
     "2>/dev/null; echo '#PS'; "
     "p=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null "
-    "| grep -o '[0-9]*' | paste -sd, -); [ -n \"$p\" ] && ps -o pid=,comm= -p \"$p\"; ")
+    "| grep -o '[0-9]*' | paste -sd, -); [ -n \"$p\" ] && ps -o pid=,uid=,comm= -p \"$p\"; "
+    "echo '#CWD'; for q in $(echo \"$p\" | tr , ' '); do "
+    "echo \"$q $(readlink /proc/$q/cwd 2>/dev/null)\"; done; echo \"#ME $(id -u)\"; ")
+MARK = re.compile(r"#(APPS|PS|CWD|ME|PROCS)\b ?(.*)")
+
+
+def sections(text: str) -> dict:
+    """'#NAME' lines split the text; '#ME x' and '#PROCS n' carry their value on the line."""
+    out, cur = {"": []}, ""
+    for line in text.splitlines():
+        m = MARK.fullmatch(line.strip())
+        if m:
+            cur = m.group(1)
+            out[cur] = [m.group(2)] if m.group(2) else []
+        else:
+            out.setdefault(cur, []).append(line)
+    return out
 
 
 def parse_gpus(text: str) -> tuple[list[Gpu], int | None]:
-    gpu_part, _, rest = text.partition("#APPS")
-    app_part, _, rest = rest.partition("#PS")
-    ps_part, _, procs = rest.partition("#PROCS")
-    names = {}
-    for line in ps_part.splitlines():
-        bits = line.split(None, 1)
-        if len(bits) == 2 and bits[0].isdigit():
-            names[bits[0]] = os.path.basename(bits[1].strip())
+    part = sections(text)
+    me = (part.get("ME") or [""])[0].strip()
+    info = {}                                          # pid -> (name, uid)
+    for line in part.get("PS", []):
+        bits = line.split(None, 2)
+        if len(bits) == 3 and bits[0].isdigit() and bits[1].isdigit():
+            info[bits[0]] = (os.path.basename(bits[2].strip()), bits[1])
+        elif len(bits) >= 2 and bits[0].isdigit():
+            info[bits[0]] = (os.path.basename(line.split(None, 1)[1].strip()), "")
+    cwd = {}
+    for line in part.get("CWD", []):
+        pid, _, path = line.strip().partition(" ")
+        if pid.isdigit() and path.strip():
+            cwd[pid] = path.strip()
     gpus, by_uuid = [], {}
-    for line in gpu_part.splitlines():
+    for line in part.get("", []):
         p = [x.strip() for x in line.split(",")]
         if len(p) == 6:
             g = Gpu(p[0], short_gpu(p[2]), int(p[3]) if p[3].isdigit() else 0,
                     float(p[4]) / 1024, float(p[5]) / 1024)
             gpus.append(g)
             by_uuid[p[1]] = g
-    for line in app_part.splitlines():
+    for line in part.get("APPS", []):
         p = [x.strip() for x in line.split(",")]
         if len(p) == 3 and p[0] in by_uuid:
             mem = float(p[2]) / 1024 if p[2].replace(".", "", 1).isdigit() else 0.0
-            by_uuid[p[0]].procs.append((p[1], names.get(p[1], "?"), mem))
-    n = procs.strip()
+            name, uid = info.get(p[1], ("?", ""))
+            by_uuid[p[0]].procs.append(Proc(p[1], name, mem, not (me and uid) or uid == me,
+                                            dir_project(cwd[p[1]]) if p[1] in cwd
+                                            else ("", "")))
+    n = (part.get("PROCS") or [""])[0].strip()
     return gpus, int(n) if n.isdigit() else None
 
 
@@ -372,13 +452,44 @@ def gpu_text_self(workers: str | None) -> str:
                                             "used_memory,process_name",
                                             "--format=csv,noheader,nounits"]).splitlines()]
     apps = [[x.strip() for x in a] for a in apps if len(a) == 4 and a[1].strip().isdigit()]
+    pids = sorted({a[1] for a in apps})
     count = len(apps)
     if workers and shutil.which("pgrep"):
         count = len(local(["pgrep", "-f", workers]).split())
-    names = [(pid, re.split(r"[\\/]", name)[-1]) for _, pid, _, name in apps]
+    ps = local(["ps", "-o", "pid=,uid=,comm=", "-p", ",".join(pids)]) if pids else ""
+    names = {pid: re.split(r"[\\/]", name)[-1] for _, pid, _, name in apps}
+    lines = ps.splitlines() or [f"{pid} {name}" for pid, name in names.items()]
+    folders = process_dirs(pids)
     return (gpus + "#APPS\n" + "".join(f"{u}, {pid}, {mem}\n" for u, pid, mem, _ in apps)
-            + "#PS\n" + "".join(f"{pid} {name}\n" for pid, name in names)
+            + "#PS\n" + "".join(f"{x}\n" for x in lines)
+            + "#CWD\n" + "".join(f"{pid} {d}\n" for pid, d in folders.items())
+            + (f"#ME {os.getuid()}\n" if ps and hasattr(os, "getuid") else "")
             + f"#PROCS {count}\n")
+
+
+def process_dirs(pids: list[str]) -> dict:
+    """pid -> the folder the process works in: its cwd on Linux; on Windows the folder of the
+    script in its command line (or the module after -m)."""
+    out = {}
+    if os.name == "nt" and pids:
+        query = ("Get-CimInstance Win32_Process -Filter \"" + " OR ".join(f"ProcessId={p}" for p in pids)
+                 + "\" | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }")
+        for line in local(["powershell", "-NoProfile", "-NonInteractive", "-Command", query]).splitlines():
+            pid, _, cmd = line.partition("\t")
+            words = split_command(cmd, windows=True) if cmd.strip() else []
+            d = next((re.split(r"[\\/](?=[^\\/]*$)", w)[0] for w in words[1:]
+                      if w.lower().endswith(".py") and re.search(r"[\\/]", w)), "")
+            if not d and "-m" in words[1:-1]:
+                d = words[words.index("-m") + 1]
+            if d:
+                out[pid.strip()] = d
+        return out
+    for pid in pids:
+        try:
+            out[pid] = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            pass
+    return out
 
 
 def poll_gpu(h: Host) -> None:

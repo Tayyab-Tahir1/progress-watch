@@ -1,4 +1,5 @@
-"""Drawing one screen: the unit view of a project, then each host's jobs, nodes and GPUs."""
+"""Drawing one screen: the projects, the run grid of a project file, then each host's jobs,
+nodes and GPUs (only those of the chosen projects, when some were chosen)."""
 from __future__ import annotations
 
 import re
@@ -6,7 +7,8 @@ import shutil
 import statistics
 import time
 
-from .hosts import Host
+from .discover import Project, discover, job_project
+from .hosts import Host, node_names
 from .project import UnitSpec
 
 RATE_WINDOW = 1800.0                    # the ETA uses the completions of the last 30 min
@@ -127,11 +129,40 @@ def gpu_strip(p: Paint, n: int, busy: list[int], mine: set[int]) -> str:
     return "".join(cells)
 
 
-def slurm_view(p: Paint, h: Host, cols: int) -> list[str]:
+def projects_view(p: Paint, projects: list[Project], cols: int) -> list[str]:
+    """One line per project: Slurm tasks done/total with an ETA, and what runs where."""
+    if not projects:
+        return []
+    out = [p("b", "PROJECTS")]
+    nw = max(8, min(24, max(len(x.name) for x in projects) + 2))
+    w = max(10, min(24, cols - 110))
+    for x in projects[:10]:
+        line = f"  {x.name[:nw - 1]:<{nw}}"
+        total = sum(x.total(k) for k in ("done", "running", "pending", "failed"))
+        if total:
+            rate = x.rate()
+            left = x.total("running") + x.total("pending")
+            eta = clock(left / rate) if rate > 0 and left else "--" if left else "done"
+            line += (f"{p.bar(x.total('done') / total, w)} {x.total('done'):4d}/{total:<4d}"
+                     f"  ETA {eta:<8} ")
+        line += x.summary(short=True) if x.active else p("d", x.summary(short=True))
+        out.append(line)
+    if len(projects) > 10:
+        out.append(p("d", f"  + {len(projects) - 10} more project(s)"))
+    return out
+
+
+def chosen(key: str, selected: set | None) -> bool:
+    return selected is None or key in selected
+
+
+def slurm_view(p: Paint, h: Host, cols: int, selected: set | None = None) -> list[str]:
     out = []
     w = max(10, min(30, cols - 60))
-    active = {n: c for n, c in h.jobs.items() if c["running"] or c["pending"] or c["failed"]}
-    finished = sorted(n for n in h.jobs if n not in active)
+    jobs = {n: c for n, c in h.jobs.items() if chosen(job_project(h, n)[0], selected)}
+    tasks = [t for t in h.tasks if chosen(t.project[0] or job_project(h, t.name)[0], selected)]
+    active = {n: c for n, c in jobs.items() if c["running"] or c["pending"] or c["failed"]}
+    finished = sorted(n for n in jobs if n not in active)
     for name, c in sorted(active.items()):
         total = sum(c.values()) - c["cancelled"]
         frac = c["done"] / total if total else 0.0
@@ -140,23 +171,25 @@ def slurm_view(p: Paint, h: Host, cols: int) -> list[str]:
                    f"  run {c['running']:<3} pend {c['pending']:<4}{fail}")
     if finished:
         out.append(p("d", f"  + {len(finished)} finished job name(s), all done"))
-    if h.tasks:
+    if tasks:
         out.append(p("d", f"  {'TASK':<16}{'JOB':<28}{'NODE':<12}{'GPU':<22}{'ELAPSED':>9}"))
-        for t in h.tasks[:MAX_TASKS]:
+        for t in tasks[:MAX_TASKS]:
             gpu = (f"{t.gpu_type} ×{t.gpu_count}" + (f"  #{','.join(map(str, t.gpu_idx))}"
                                                      if t.gpu_idx else "")) if t.gpu_count else "-"
             out.append(f"  {t.task[:15]:<16}{t.name[:27]:<28}{t.node[:11]:<12}"
                        f"{p('g', f'{gpu:<22}')}{t.elapsed:>9}")
-        if len(h.tasks) > MAX_TASKS:
-            out.append(p("d", f"  + {len(h.tasks) - MAX_TASKS} more running task(s)"))
-    if h.nodes:
+        if len(tasks) > MAX_TASKS:
+            out.append(p("d", f"  + {len(tasks) - MAX_TASKS} more running task(s)"))
+    used = {name for t in tasks for name in node_names(t.node)}
+    nodes = [n for n in h.nodes if selected is None or n.name in used]
+    if nodes:
         mine = {}
-        for t in h.tasks:
+        for t in tasks:
             mine.setdefault(t.node, set()).update(t.gpu_idx)
         out.append(p("d", f"  {'NODE':<12}{'GPUS':<14}USE   ")
                    + p("g", "█") + p("d", " yours  ") + p("m", "▓") + p("d", " others  ")
                    + p("d", "░ free"))
-        for n in h.nodes:
+        for n in nodes:
             yours = mine.get(n.name, set())
             out.append(f"  {n.name[:11]:<12}{f'{n.gpu_type} ×{n.total}':<14}"
                        f"{gpu_strip(p, n.total, n.busy, yours)}  "
@@ -164,25 +197,33 @@ def slurm_view(p: Paint, h: Host, cols: int) -> list[str]:
     return out
 
 
-def gpu_view(p: Paint, h: Host) -> list[str]:
+def gpu_view(p: Paint, h: Host, selected: set | None = None) -> list[str]:
+    """Each GPU with its processes: the chosen projects' named (with the project), the rest
+    counted as other."""
     out = []
     for g in h.gpus:
-        procs = ""
-        if g.procs:
-            names = {}
-            for _, name, _ in g.procs:
-                names[name] = names.get(name, 0) + 1
-            procs = "  " + ", ".join(f"{n} ×{c}" if c > 1 else n for n, c in names.items())
-        else:
+        names, others = {}, 0
+        for proc in g.procs:
+            if proc.mine and chosen(proc.project[0], selected):
+                label = f"{proc.name} ({proc.project[1]})" if proc.project[1] else proc.name
+                names[label] = names.get(label, 0) + 1
+            else:
+                others += 1
+        shown = [f"{n} ×{c}" if c > 1 else n for n, c in names.items()]
+        procs = "  " + (", ".join(shown) if shown else "")
+        if others:
+            procs += p("d", f"{', ' if shown else ''}{others} other")
+        if not g.procs:
             procs = "  " + p("d", "idle")
         out.append(f"  GPU{g.index:<2} {g.name[:14]:<14} {p.bar(g.util / 100, 12, 'c')} {g.util:3d}%"
                    f"  mem {g.used_gb:4.1f}/{g.total_gb:.1f} GB{procs}")
-    if h.gpu and h.n_procs is not None:
-        out.append(p("d", f"  {'workers' if h.workers else 'GPU processes'}: {h.n_procs}"))
+    if h.gpu and h.workers and h.n_procs is not None:
+        out.append(p("d", f"  workers: {h.n_procs}"))
     return out
 
 
-def host_view(p: Paint, hosts: list[Host], spec: UnitSpec | None, cols: int) -> list[str]:
+def host_view(p: Paint, hosts: list[Host], spec: UnitSpec | None, cols: int,
+              selected: set | None = None) -> list[str]:
     out = [p("b", "MACHINES")]
     lw = max(10, max(len(h.label) for h in hosts) + 2)
     for h in hosts:
@@ -206,19 +247,23 @@ def host_view(p: Paint, hosts: list[Host], spec: UnitSpec | None, cols: int) -> 
                          + (f"  [{', '.join(f'{d} x{n}' for d, n in sorted(devs.items()))}]"
                             if devs else ""))
             out.append(f"{head}  {status}")
-            out += slurm_view(p, h, cols) + gpu_view(p, h)
+            out += slurm_view(p, h, cols, selected) + gpu_view(p, h, selected)
     return out
 
 
 def frame(hosts: list[Host], spec: UnitSpec | None, title: str, interval: float,
-          color: bool = True) -> str:
+          color: bool = True, selected: set | None = None, files: dict | None = None) -> str:
     p = Paint(color)
     cols = shutil.get_terminal_size((120, 40)).columns
     out = [f"{p('b', title)}   {time.strftime('%H:%M:%S')}   refresh {interval:g}s   "
            + p("d", "(Ctrl-C quits)"), ""]
+    projects = [x for x in discover(hosts, files) if chosen(x.key, selected)
+                and (x.hosts or selected is not None)]
+    if projects:
+        out += projects_view(p, projects, cols) + [""]
     if spec and any(h.folder for h in hosts):         # only hosts with project folders
         out += unit_view(p, spec, hosts, cols) + [""]
-    out += host_view(p, hosts, spec, cols)
+    out += host_view(p, hosts, spec, cols, selected)
     return "\n".join(cut(line, cols) for line in out)
 
 
@@ -233,4 +278,4 @@ def cut(line: str, cols: int) -> str:
             out, i = out + line[i:j], j
             continue
         out, n, i = out + line[i], n + 1, i + 1
-    return out + "…" + COLOR["0"]
+    return out + "…" + (COLOR["0"] if "\033" in line else "")

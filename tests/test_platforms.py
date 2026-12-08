@@ -122,7 +122,7 @@ def test_self_probe_and_gpus_use_no_shell(monkeypatch):
     assert (h.slurm, h.gpu) == (False, True)
     H.poll_gpu(h)
     assert [(g.name, g.util) for g in h.gpus] == [("RTX 4090", 88)] and h.n_procs == 2
-    assert [name for _, name, _ in h.gpus[0].procs] == ["python.exe", "python3"]
+    assert [x.name for x in h.gpus[0].procs] == ["python.exe", "python3"]
     outputs["--query-gpu"] = ""                    # nvidia-smi failed or hung this time
     with pytest.raises(RuntimeError):
         H.poll_gpu(h)
@@ -176,12 +176,10 @@ def test_this_machine_once(capsys, tmp_path, monkeypatch):
     assert "MACHINES" in out and "this machine" in out
 
 
-def test_register_and_default_from_the_command_line(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(PR, "CONFIG_DIR", tmp_path / "cfg")
-    monkeypatch.setattr(cli, "CONFIG_DIR", tmp_path / "cfg")
+def test_register_from_the_command_line(tmp_path, capsys):
     (tmp_path / "p.json").write_text(json.dumps({"title": "my sweep"}))
-    assert cli.main(["--register", "sweep", str(tmp_path / "p.json"), "--set-default", "sweep"]) == 0
+    assert cli.main(["--register", "sweep", str(tmp_path / "p.json")]) == 0
     assert "registered sweep" in capsys.readouterr().out
     assert cli.main(["--list-projects"]) == 0
     out = capsys.readouterr().out
-    assert "my sweep" in out and "default" in out and "sweep.json" in out
+    assert "my sweep" in out and "p.json" in out
