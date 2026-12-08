@@ -2,41 +2,93 @@
 from __future__ import annotations
 
 import itertools
+import json
 import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
-CONFIG_DIR = Path.home() / ".config" / "progress"
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "progress"
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
-def find_config(name: str | None, cwd: Path) -> Path | None:
-    """--project NAME|FILE, else progress.json in cwd or a parent, else the default project."""
+def find_config(name: str | None, cwd: Path) -> tuple[Path, str] | None:
+    """The project file and its name: --project NAME|FILE, else progress.json in cwd or a
+    parent, else the default project."""
     if name:
         if name == "none":
             return None
         p = Path(name).expanduser()
         if p.is_file():
-            return p
+            return p.resolve(), p.resolve().parent.name
         p = CONFIG_DIR / f"{name}.json"
         if p.is_file():
-            return p
+            return resolve(p)
         raise SystemExit(f"progress: no project {name!r} (looked for a file and {p})")
     for d in (cwd, *cwd.parents):
         if (d / "progress.json").is_file():
-            return d / "progress.json"
+            return d / "progress.json", d.name
     default = CONFIG_DIR / "default.json"
-    return default if default.is_file() else None
+    return resolve(default) if default.is_file() else None
 
 
-def project_name(path: Path) -> str:
-    """'<config dir>/sweep.json' -> 'sweep' (default.json linked to sweep.json -> 'sweep');
-    a progress.json elsewhere -> the name of its folder."""
-    if path.parent == CONFIG_DIR:
-        if path.is_symlink() and Path(os.readlink(path)).parent == Path("."):
-            return Path(os.readlink(path)).stem
-        return path.stem
-    return path.parent.name
+def pointer(path: Path) -> dict:
+    """A registration file's content if it only points elsewhere ({"project_file": ...} or
+    {"default": NAME}), else {}."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) and set(data) in ({"project_file"}, {"default"}) else {}
+
+
+def resolve(path: Path, depth: int = 0) -> tuple[Path, str]:
+    """A file in the config folder -> (the project file, the project's name)."""
+    if path.is_symlink() and Path(os.readlink(path)).parent == Path(".") and depth < 3:
+        link = Path(os.readlink(path))                 # default.json -> NAME.json
+        return resolve(path.parent / link, depth + 1)[0], link.stem
+    ref = pointer(path)
+    if "project_file" in ref:
+        target = Path(ref["project_file"]).expanduser()
+        if not target.is_file():
+            raise SystemExit(f"progress: {path} points to {target}, which does not exist")
+        return target, path.stem
+    if "default" in ref and depth < 3:
+        return resolve(CONFIG_DIR / f"{ref['default']}.json", depth + 1)
+    return path, path.stem
+
+
+def register(name: str, file: str) -> str:
+    """Save NAME in the config folder as a pointer to FILE (no symlink needed, any OS)."""
+    target = Path(file).expanduser().resolve()
+    if not NAME.fullmatch(name) or name in ("default", "none"):
+        raise SystemExit(f"progress: {name!r} is not a usable project name")
+    try:
+        json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"progress: cannot read {target} as JSON ({e})") from None
+    out = CONFIG_DIR / f"{name}.json"
+    if out.exists() and not out.is_symlink() and not pointer(out):
+        raise SystemExit(f"progress: {out} is a project file, not a registration; remove it first")
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if out.is_symlink():
+        out.unlink()
+    out.write_text(json.dumps({"project_file": str(target)}) + "\n", encoding="utf-8")
+    return f"registered {name} -> {target}"
+
+
+def set_default(name: str) -> str:
+    if not NAME.fullmatch(name) or name in ("default", "none"):
+        raise SystemExit(f"progress: {name!r} is not a usable project name")
+    if not (CONFIG_DIR / f"{name}.json").is_file():
+        raise SystemExit(f"progress: no project {name!r} in {CONFIG_DIR}; register it first")
+    out = CONFIG_DIR / "default.json"
+    if out.exists() and not out.is_symlink() and not pointer(out):
+        raise SystemExit(f"progress: {out} is a project file, not a registration; remove it first")
+    if out.is_symlink():
+        out.unlink()
+    out.write_text(json.dumps({"default": name}) + "\n", encoding="utf-8")
+    return f"default project: {name}"
 
 
 def expand(values) -> list[str]:

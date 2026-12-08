@@ -64,20 +64,50 @@ def test_ranges_and_unit_spec():
     assert len(spec.expected()) == 8 and spec.files() == ["result.json", "select.json"]
 
 
-def test_config_lookup_and_names(tmp_path, monkeypatch):
-    (tmp_path / "progress.json").write_text("{}")
+def test_config_lookup_names_and_registration(tmp_path, monkeypatch):
+    (tmp_path / "progress.json").write_text('{"title": "here"}')
     sub = tmp_path / "a" / "b"
     sub.mkdir(parents=True)
-    assert PR.find_config(None, sub) == tmp_path / "progress.json"
+    assert PR.find_config(None, sub) == (tmp_path / "progress.json", tmp_path.name)
     assert PR.find_config("none", sub) is None
-    monkeypatch.setattr(PR, "CONFIG_DIR", tmp_path / "cfg")
+    cfg = tmp_path / "cfg"
+    monkeypatch.setattr(PR, "CONFIG_DIR", cfg)
     with pytest.raises(SystemExit):
         PR.find_config("missing", sub)
-    (tmp_path / "cfg").mkdir()
-    (tmp_path / "cfg" / "sweep.json").write_text("{}")
-    os.symlink("sweep.json", tmp_path / "cfg" / "default.json")
-    assert PR.project_name(tmp_path / "cfg" / "default.json") == "sweep"
-    assert PR.project_name(tmp_path / "x" / "progress.json") == "x"
+    with pytest.raises(SystemExit):
+        PR.set_default("sweep")                        # not registered yet
+    PR.register("sweep", str(tmp_path / "progress.json"))
+    PR.set_default("sweep")
+    assert json.loads((cfg / "sweep.json").read_text()) == {
+        "project_file": str((tmp_path / "progress.json").resolve())}
+    assert PR.find_config("sweep", sub)[1] == "sweep"
+    assert PR.find_config(None, tmp_path.parent) == ((tmp_path / "progress.json").resolve(), "sweep")
+    with pytest.raises(SystemExit):
+        PR.register("default", str(tmp_path / "progress.json"))
+    (cfg / "real.json").write_text('{"title": "a project file, not a pointer"}')
+    with pytest.raises(SystemExit):
+        PR.register("real", str(tmp_path / "progress.json"))
+    assert "sweep" in cli.list_projects() and "here" in cli.list_projects()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need extra rights on Windows")
+def test_symlinked_registrations_still_work(tmp_path, monkeypatch):
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    monkeypatch.setattr(PR, "CONFIG_DIR", cfg)
+    (tmp_path / "p.json").write_text("{}")
+    os.symlink(tmp_path / "p.json", cfg / "sweep.json")
+    os.symlink("sweep.json", cfg / "default.json")
+    assert PR.find_config(None, tmp_path)[1] == "sweep"
+    PR.set_default("sweep")                            # replaces the symlink with a pointer
+    assert PR.find_config(None, tmp_path) == (cfg / "sweep.json", "sweep")
+    PR.register("other", str(tmp_path / "p.json"))
+    (cfg / "default.json").unlink()
+    os.symlink("other.json", cfg / "default.json")     # a hand-made link to a registration
+    assert PR.find_config(None, tmp_path) == ((tmp_path / "p.json").resolve(), "other")
+    for bad in ("none", "default", "../x"):
+        with pytest.raises(SystemExit):
+            PR.set_default(bad)
 
 
 # ── Slurm ───────────────────────────────────────────────────────────────────────

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import threading
 import time
@@ -12,30 +13,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .project import UnitSpec, expand, jpath
+from .transport import (SELF, connect, default_mode, disconnect, run, split_targets,  # noqa: F401
+                        ssh_target)
 
-SELF = "self"
-MUX = ["-o", "ControlPath=/tmp/progress-ssh-%C", "-o", "ControlPersist=600",
-       "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR"]
-SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ControlMaster=auto", *MUX]   # polls never prompt
 SLURM_EVERY, GPU_EVERY, SACCT_HOURS = 10.0, 2.0, 48
 FAILED = ("FAILED", "TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL", "PREEMPTED", "BOOT_FAIL", "DEADLINE")
-
-
-def ssh_target(text: str) -> list[str]:
-    """'hpc' -> ['hpc']; 'me@box:2222' -> ['-p', '2222', 'me@box'];
-    'ssh -p 2 me@b' -> ['-p', '2', 'me@b']."""
-    if text.startswith("ssh "):
-        return shlex.split(text)[1:]
-    m = re.fullmatch(r"(?P<dest>(?:[^@\s]+@)?[^:@\s]+):(?P<port>\d+)", text)
-    return ["-p", m["port"], m["dest"]] if m else [text]
-
-
-def split_targets(args: list[str]) -> list[str]:
-    """Arguments to hosts: a quoted "ssh ..." stays whole, other arguments split on spaces."""
-    out = []
-    for a in args:
-        out += [a.strip()] if a.strip().startswith("ssh ") else a.split()
-    return out
 
 
 def short_gpu(name: str) -> str:
@@ -96,6 +78,9 @@ class Host:
     gpus: list = field(default_factory=list)
     n_procs: int | None = None
     opened: bool = False                               # this run opened the ssh connection
+    mode: str = field(default_factory=default_mode)    # ssh: "master" or "session"
+    session: object = None                             # the open Session, in session mode
+    reopened: float = 0.0
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     @property
@@ -103,54 +88,48 @@ class Host:
         return ssh_target(self.alias)
 
 
-# ── connections ─────────────────────────────────────────────────────────────────
-def connect(h: Host) -> bool:
-    """Open the shared ssh connection in the terminal (a password is asked here, once)."""
-    if h.alias == SELF:
-        return True
-    if subprocess.run(["ssh", *MUX, "-O", "check", *h.target], capture_output=True).returncode == 0:
-        return True                                    # already open
-    print(f"connecting to {h.label} ({' '.join(h.target)}) …", flush=True)
-    h.opened = subprocess.run(["ssh", "-o", "ControlMaster=yes", *MUX, "-fN", *h.target]).returncode == 0
-    if not h.opened:
-        h.error = "could not connect (wrong password, host down, or no route)"
-    return h.opened
-
-
-def disconnect(h: Host) -> None:
-    if h.opened:
-        subprocess.run(["ssh", *MUX, "-O", "exit", *h.target], capture_output=True)
-
-
-def run(host: Host, command: str, timeout: float = 30.0) -> str:
-    argv = ["bash", "-c", command] if host.alias == SELF else SSH + host.target + [command]
-    r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
-    if r.returncode == 255 and host.alias != SELF:
-        raise RuntimeError("connection lost; a password host needs progress restarted")
-    if r.returncode != 0:
-        raise RuntimeError((r.stderr.strip().splitlines() or [f"exit {r.returncode}"])[-1])
-    return r.stdout
-
-
+# ── probing ─────────────────────────────────────────────────────────────────────
 def probe(h: Host) -> None:
-    out = run(h, "command -v squeue >/dev/null 2>&1 && echo SLURM; "
-                 "nvidia-smi -L 2>/dev/null | grep -q '^GPU [0-9]' && echo GPU; true")
-    h.slurm, h.gpu, h.probed = "SLURM" in out, "GPU" in out, True
+    """Which sections the host has: Slurm (squeue) and NVIDIA GPUs (nvidia-smi lists one)."""
+    if h.alias == SELF:
+        h.slurm = shutil.which("squeue") is not None
+        h.gpu = bool(re.search(r"^GPU \d", local(["nvidia-smi", "-L"]), re.M))
+    else:
+        out = run(h, "command -v squeue >/dev/null 2>&1 && echo SLURM; "
+                     "nvidia-smi -L 2>/dev/null | grep -q '^GPU [0-9]' && echo GPU; true")
+        h.slurm, h.gpu = "SLURM" in out, "GPU" in out
+    h.probed = True
+
+
+def local(argv: list[str], timeout: float = 20.0) -> str:
+    """Output of a program on this machine, or '' if it is missing or fails."""
+    if not shutil.which(argv[0]):
+        return ""
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return r.stdout if r.returncode == 0 else ""
 
 
 # ── project units ───────────────────────────────────────────────────────────────
 def list_units_ssh(h: Host, spec: UnitSpec) -> tuple[list, float]:
     names = " -o ".join(f"-name {shlex.quote(f)}" for f in spec.files()) or "-false"
-    out = run(h, f"cd {h.folder}/{spec.root} 2>/dev/null && find . -mindepth {spec.depth} "
-                 f"-maxdepth {spec.depth + 1} \\( -type d -o {names} \\) -printf '%y %T@ %P\\n' "
-                 f"2>/dev/null; echo NOW $(date +%s)")
+    find = f"find . -mindepth {spec.depth} -maxdepth {spec.depth + 1} \\( -type d -o {names} \\)"
+    out = run(h, f"cd {h.folder}/{spec.root} 2>/dev/null && "      # GNU find, else BSD (macOS)
+                 f"if find . -maxdepth 0 -printf '' >/dev/null 2>&1; "
+                 f"then {find} -printf '%y %T@ %P\\n' 2>/dev/null; "
+                 f"else {find} -exec stat -f '%Sp %m %N' {{}} + 2>/dev/null; fi; "
+                 f"echo NOW $(date +%s)")
     now, rows = time.time(), []
     for line in out.splitlines():
         if line.startswith("NOW "):
             now = float(line.split()[1])
         elif line.count(" ") >= 2:
             kind, mtime, rel = line.split(" ", 2)
-            rows.append((kind, float(mtime), rel))
+            rows.append(("d" if kind.startswith("d") else "f", float(mtime),
+                         rel[2:] if rel.startswith("./") else rel))
     return rows, now
 
 
@@ -385,10 +364,34 @@ def parse_gpus(text: str) -> tuple[list[Gpu], int | None]:
     return gpus, int(n) if n.isdigit() else None
 
 
+def gpu_text_self(workers: str | None) -> str:
+    """This machine's GPUs in the same text form as GPU_QUERY, without a shell (any OS)."""
+    gpus = local(["nvidia-smi", "--query-gpu=index,uuid,name,utilization.gpu,memory.used,"
+                  "memory.total", "--format=csv,noheader,nounits"])
+    apps = [a.split(",", 3) for a in local(["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,"
+                                            "used_memory,process_name",
+                                            "--format=csv,noheader,nounits"]).splitlines()]
+    apps = [[x.strip() for x in a] for a in apps if len(a) == 4 and a[1].strip().isdigit()]
+    count = len(apps)
+    if workers and shutil.which("pgrep"):
+        count = len(local(["pgrep", "-f", workers]).split())
+    names = [(pid, re.split(r"[\\/]", name)[-1]) for _, pid, _, name in apps]
+    return (gpus + "#APPS\n" + "".join(f"{u}, {pid}, {mem}\n" for u, pid, mem, _ in apps)
+            + "#PS\n" + "".join(f"{pid} {name}\n" for pid, name in names)
+            + f"#PROCS {count}\n")
+
+
 def poll_gpu(h: Host) -> None:
-    count = (f"pgrep -fc {shlex.quote(h.workers)}" if h.workers else
-             "nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | grep -c '^[0-9]'")
-    gpus, procs = parse_gpus(run(h, GPU_QUERY + f"echo \"#PROCS $({count})\""))
+    if h.alias == SELF:
+        text = gpu_text_self(h.workers)
+    else:
+        count = (f"pgrep -fc {shlex.quote(h.workers)}" if h.workers else
+                 "nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null "
+                 "| grep -c '^[0-9]'")
+        text = run(h, GPU_QUERY + f"echo \"#PROCS $({count})\"")
+    gpus, procs = parse_gpus(text)
+    if not gpus:
+        raise RuntimeError("nvidia-smi returned no GPU data")      # keep the last good data
     with h.lock:
         h.gpus, h.n_procs = gpus, procs
 

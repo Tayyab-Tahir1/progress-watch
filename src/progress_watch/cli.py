@@ -10,9 +10,10 @@ import threading
 import time
 from pathlib import Path
 
-from . import __version__, demo
+from . import __version__, demo, project
 from .hosts import SELF, Host, connect, disconnect, poller, split_targets, ssh_target
-from .project import CONFIG_DIR, UnitSpec, find_config, project_name
+from .project import CONFIG_DIR, UnitSpec, find_config, pointer, register, set_default
+from .transport import MODES, default_mode
 from .view import frame
 
 HELP = f"""\
@@ -23,6 +24,9 @@ usage:
   progress HOST [HOST ...] [SECONDS]                 short form, same thing
   progress --demo                                    a made-up example, no connection
   progress help | --help                             this help
+
+  It only reads: nothing is installed on the hosts and nothing in your code changes. Slurm
+  jobs and GPUs are found on their own; a project file (optional, below) adds your runs.
 
 hosts (any mix):
   hpc lab                     ssh aliases from ~/.ssh/config
@@ -36,6 +40,8 @@ passwords:
   Before the screen starts, one ssh connection per host is opened in this terminal. A host
   without a saved key asks for its password here, once, one host after another; every
   refresh reuses that connection, and the connections opened here are closed on exit.
+  Runs on macOS, Linux and Windows (Windows 10 or newer, with its built-in OpenSSH client).
+  Remote hosts need bash (Linux or macOS).
 
 what is shown, per host (found automatically):
   Slurm      your job arrays per job name: done/total bar, running, pending, failed;
@@ -53,18 +59,23 @@ options:
       --once                  print one screen and exit
       --color auto|always|never
       --no-color              same as --color never
+      --ssh-mode MODE         auto (default), master or session: how one ssh connection is
+                              kept per host. master = ssh ControlMaster (macOS, Linux);
+                              session = one ssh kept open (any OS; the Windows default)
       --list-projects         the registered projects
+      --register NAME FILE    register a project file under NAME
+      --set-default NAME      the project used when no other is found
       --demo                  a made-up project on made-up machines
       --version
 
 projects:
-  A project file says where a project's result folders are on each host and which file
-  marks a unit as started or done. Found by --project NAME|FILE, else progress.json in the
-  current folder or a parent, else {CONFIG_DIR}/default.json. Format:
-  https://github.com/Tayyab-Tahir1/progress-watch#project-file. Register one with
-    ln -s /path/to/progress.json {CONFIG_DIR}/NAME.json
-  and make it the default with
-    ln -sfn NAME.json {CONFIG_DIR}/default.json
+  A project file (JSON) says where a project's result folders are on each host and which
+  file marks a unit as started or done. Found by --project NAME|FILE, else progress.json in
+  the current folder or a parent, else the default project. Format:
+  https://github.com/Tayyab-Tahir1/progress-watch#project-file
+    progress --register sweep /path/to/progress.json
+    progress --set-default sweep
+  Registrations are kept in {CONFIG_DIR}.
 
 examples:
   progress --hosts hpc lab --interval 1
@@ -78,17 +89,44 @@ keys: Ctrl-C quits.
 
 
 def list_projects() -> str:
+    CONFIG_DIR = project.CONFIG_DIR                  # read now, so tests can move it
     if not CONFIG_DIR.is_dir():
         return f"no projects registered ({CONFIG_DIR} does not exist)"
     rows = []
     for f in sorted(CONFIG_DIR.glob("*.json")):
-        target = os.readlink(f) if f.is_symlink() else ""
+        ref = pointer(f)
+        target = (os.readlink(f) if f.is_symlink() else ref.get("project_file")
+                  or (f"{ref['default']}.json" if "default" in ref else ""))
         try:
-            title = json.loads(f.read_text()).get("title", "")
-        except (OSError, ValueError):
+            title = "" if "default" in ref else json.loads(
+                Path(ref.get("project_file", f)).read_text(encoding="utf-8")).get("title", "")
+        except (OSError, ValueError, AttributeError):
             title = "(unreadable)"
         rows.append(f"  {f.stem:<12} {title}" + (f"\n  {'':<12} -> {target}" if target else ""))
     return f"projects in {CONFIG_DIR}:\n" + ("\n".join(rows) or "  (none)")
+
+
+def setup_console() -> None:
+    """Colours and cursor moves on Windows consoles, and UTF-8 bars on any output."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            k = ctypes.WinDLL("kernel32")
+            k.GetStdHandle.restype = ctypes.c_void_p
+            k.GetStdHandle.argtypes = [ctypes.c_uint32]
+            k.GetConsoleMode.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+            k.SetConsoleMode.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            out, mode = k.GetStdHandle(ctypes.c_uint32(-11).value), ctypes.c_uint32()
+            if k.GetConsoleMode(out, ctypes.byref(mode)):
+                k.SetConsoleMode(out, mode.value | 0x0004)   # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        except (OSError, AttributeError):
+            pass
+    encoding = (getattr(sys.stdout, "encoding", None) or "").lower().replace("-", "")
+    if sys.stdout is not None and encoding != "utf8":
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
 
 
 def parser() -> argparse.ArgumentParser:
@@ -101,7 +139,10 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--color", choices=("auto", "always", "never"), default="auto")
     ap.add_argument("--no-color", action="store_true")
+    ap.add_argument("--ssh-mode", choices=MODES, default="auto")
     ap.add_argument("--list-projects", action="store_true")
+    ap.add_argument("--register", nargs=2, metavar=("NAME", "FILE"))
+    ap.add_argument("--set-default", metavar="NAME")
     ap.add_argument("--demo", action="store_true")
     ap.add_argument("--version", action="store_true")
     ap.add_argument("-h", "--help", action="store_true")
@@ -117,15 +158,20 @@ def build(args: argparse.Namespace) -> tuple[list[Host], UnitSpec | None, str, f
         interval = args.interval
     if interval <= 0:
         raise SystemExit("progress: --interval must be above 0")
-    path = find_config(args.project, Path.cwd())
-    cfg = json.loads(path.read_text()) if path else {}
+    found = find_config(args.project, Path.cwd())
+    try:
+        cfg = json.loads(found[0].read_text(encoding="utf-8")) if found else {}
+    except ValueError as e:
+        raise SystemExit(f"progress: {found[0]} is not valid JSON ({e})") from None
     hcfg = cfg.get("hosts", {})
     aliases = split_targets(args.hosts) + words or list(hcfg) or [SELF]
+    mode = default_mode() if args.ssh_mode == "auto" else args.ssh_mode
     hosts = [Host(a, hcfg.get(a, {}).get("label", "this machine" if a == SELF else
                                          ssh_target(a)[-1][:20]),
-                  hcfg.get(a, {}).get("dir"), hcfg.get(a, {}).get("workers")) for a in aliases]
+                  hcfg.get(a, {}).get("dir"), hcfg.get(a, {}).get("workers"), mode=mode)
+             for a in aliases]
     spec = UnitSpec.parse(cfg["units"]) if "units" in cfg else None
-    title = cfg.get("title", "progress") + (f"  [{project_name(path)}]" if path else "")
+    title = cfg.get("title", "progress") + (f"  [{found[1]}]" if found else "")
     return hosts, spec, title, interval, args.jobs or cfg.get("jobs")
 
 
@@ -145,6 +191,7 @@ def screen(draw, interval: float) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    setup_console()
     if argv[:1] == ["help"]:
         print(HELP)
         return 0
@@ -162,6 +209,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.list_projects:
         print(list_projects())
         return 0
+    if args.register or args.set_default:
+        if args.register:
+            print(register(*args.register))
+        if args.set_default:
+            print(set_default(args.set_default))
+        return 0
     color = {"always": True, "never": False}.get("never" if args.no_color else args.color,
                                                  sys.stdout.isatty())
     if args.demo:
@@ -175,8 +228,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     hosts, spec, title, interval, jobs = build(args)
     stop = threading.Event()
-    live = [h for h in hosts if connect(h)]            # passwords, one host after another
     try:
+        live = [h for h in hosts if connect(h)]        # passwords, one host after another
         if args.once:
             for h in live:
                 poller(h, spec, jobs, interval, stop, once=True)
@@ -187,6 +240,9 @@ def main(argv: list[str] | None = None) -> int:
                              daemon=True).start()
         screen(lambda: frame(hosts, spec, title, interval,
                              color if args.color != "auto" or args.no_color else True), interval)
+    except KeyboardInterrupt:                          # Ctrl-C at a password prompt
+        print()
+        return 130
     finally:
         stop.set()
         for h in hosts:

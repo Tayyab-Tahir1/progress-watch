@@ -3,6 +3,7 @@
 `progress` gives a live, full-screen view of your jobs on several machines at once: Slurm clusters, GPU workstations and the machine you are on. Each host is reached over one ssh connection.
 
 - It is **read-only**: it never submits, cancels or changes anything.
+- It runs on **macOS, Linux and Windows**.
 - It uses only the **Python standard library** (3.9 or newer), so there is nothing else to install.
 
 ![progress --demo](https://raw.githubusercontent.com/Tayyab-Tahir1/progress-watch/main/docs/screenshot.png)
@@ -14,6 +15,8 @@
 ```
 pipx install progress-watch        # or: uv tool install progress-watch
 ```
+
+On Windows, `pipx` or `uv` must be installed first (`pip install pipx`, or uv from its website); the commands then work in PowerShell, Windows Terminal or cmd.
 
 This installs two commands, `progress` and `progress-watch`, which do the same thing. Use `progress-watch` on machines where another `progress` command already exists; many Linux systems ship an unrelated copy viewer with that name.
 
@@ -42,6 +45,33 @@ Ctrl-C quits.
 - A host without a saved key asks for its password there, once, one host after another.
 - Every refresh reuses that connection.
 - The connections it opened are closed when you quit.
+
+## How it works
+
+You do not add anything to your code, and nothing is installed on the hosts.
+
+1. **Connect.** `progress` opens one ssh connection per host, using the ssh client already on your computer. Passwords are typed here, once per host.
+2. **Look around.** On each host it checks whether Slurm (`squeue`) and NVIDIA GPUs (`nvidia-smi`) are present.
+3. **Poll.** Every refresh it sends a few short read-only shell commands over that connection and draws what comes back:
+   - `squeue`, `sacct`, `scontrol` and `sinfo` for Slurm;
+   - `nvidia-smi` for the GPUs;
+   - `find` for your result folders, if you have a project file.
+
+The Slurm and GPU sections need no setup at all. Only the optional **project view**, a grid of your runs, needs a small JSON file that says where the result folders are and which file means "done" ([Project file](#project-file)). Your training code already writes those files; it does not need to know about `progress`.
+
+**Operating systems.**
+- **Your computer** can be macOS, Linux or Windows 10 or newer. Windows has an OpenSSH client built in; if `ssh` is missing, add "OpenSSH Client" under Settings > Optional features.
+- **Remote hosts** need `bash`, so they must be Linux or macOS servers, which covers Slurm clusters and GPU servers.
+- **`self`** (this machine) works on all three: it reads folders and `nvidia-smi` directly, without a shell.
+
+**One connection per host.** There are two ways to keep it; `--ssh-mode` picks one:
+
+| Mode | How | Default on |
+|---|---|---|
+| `master` | ssh ControlMaster: each poll is a short ssh command on the shared connection | macOS, Linux |
+| `session` | one ssh process stays open and runs a remote bash that reads the poll commands | Windows (its OpenSSH has no ControlMaster) |
+
+`session` also works on macOS and Linux. It is useful where ControlMaster sockets cannot be created.
 
 ## What it shows
 
@@ -135,19 +165,21 @@ Each entry in `states` uses these keys:
 | `elapsed_before` | A JSON path in the file giving the seconds already spent before the file was written. It dates the unit's start. |
 | `dir: true` | The state holds when the unit folder exists |
 
-**Registering a project and making it the default:**
+**Registering a project and making it the default** (the same on every OS):
 
 ```
-ln -s /path/to/progress.json ~/.config/progress/NAME.json
-ln -sfn NAME.json ~/.config/progress/default.json
+progress --register NAME /path/to/progress.json
+progress --set-default NAME
 ```
+
+The registrations are small files in `~/.config/progress` (on Windows `%USERPROFILE%\.config\progress`; `$XDG_CONFIG_HOME/progress` when that is set). Each one points to your project file, so edits to the project file are picked up. Symlinks placed there by hand also work.
 
 ## Requirements and notes
 
-- **On your machine:** Python 3.9 or newer and OpenSSH (macOS or Linux).
+- **On your machine:** Python 3.9 or newer and an OpenSSH client; macOS, Linux or Windows 10 or newer.
 - **On remote hosts:**
-  - `bash`;
-  - GNU `find`, only for project units;
+  - `bash` (Linux or macOS);
+  - `find`, only for project units (GNU or BSD);
   - the Slurm tools or `nvidia-smi` for those sections.
 - **Remote hosts run no Python.**
 - **Load on the hosts.** Each refresh runs one short listing per host. The Slurm queries run every 10 s, so the scheduler is spared even at `--interval 1`.
@@ -156,6 +188,7 @@ ln -sfn NAME.json ~/.config/progress/default.json
 
 ```
 python -m pytest -q                # no remote machine needed
+PROGRESS_TEST_HOSTS="hpc gpu-box" python -m pytest -q tests/test_live_ssh.py   # real hosts, both ssh modes
 python scripts/screenshot.py       # docs/screenshot.png from the demo (needs Chrome)
 ```
 
