@@ -45,6 +45,9 @@ def test_flags_and_short_form_give_the_same_hosts():
     assert [h.alias for h in ha] == [h.alias for h in hb] == ["hpc", "lab"] and ia == ib == 2.0
     c = cli.parser().parse_known_args(["-H", "ssh -p 2 me@b", "self", "-p", "none"])[0]
     assert [h.alias for h in cli.build(c)[0]] == ["ssh -p 2 me@b", "self"]
+    for argv in (["--host", "hpc", "lab", "3"], ["--hosts", "hpc", "lab", "3"], ["hpc", "lab", "3"]):
+        hosts, interval, _, given = cli.build(cli.parser().parse_known_args(argv)[0])
+        assert [h.alias for h in hosts] == given == ["hpc", "lab"] and interval == 3.0, argv
 
 
 def test_help_version_and_unknown_options(capsys):
@@ -165,6 +168,14 @@ def test_slurm_gpu_allocation_and_nodes():
     alloc = H.parse_alloc("#JOB 12\n   JOB_GRES=gpu:A100:2\n"
                           "     Nodes=gpu-a01 CPU_IDs=64-65 Mem=49152 GRES=gpu:A100:2(IDX:3,6)\n#JOB 13\n")
     assert alloc == {"12": [("gpu-a01", "gpu:A100:2(IDX:3,6)")], "13": []}
+    # scontrol on an array's first task lists every task; finished ones have an empty GRES
+    whole_array = ("#JOB 50\nJobId=50 ArrayJobId=50 ArrayTaskId=0 JobName=x\n"
+                   "   JOB_GRES=gpu:L40:1\n     Nodes=gpu-l02 CPU_IDs=0-3 Mem=1 GRES=gpu:L40:1(IDX:1)\n"
+                   "JobId=53 ArrayJobId=50 ArrayTaskId=3 JobName=x\n"
+                   "     Nodes=gpu-a01 CPU_IDs=4-7 Mem=1 GRES=gpu:A100:1(IDX:6)\n"
+                   "JobId=51 ArrayJobId=50 ArrayTaskId=1 JobName=x\n"
+                   "     Nodes=gpu-l02 CPU_IDs=8-9 Mem=1 GRES=\n")
+    assert H.parse_alloc(whole_array) == {"50": [("gpu-l02", "gpu:L40:1(IDX:1)")]}
     nodes = H.parse_nodes("gpu-a01   gpu:A100:8   gpu:A100:5(IDX:0-3,6),mps:0\n"
                           "gpu-a01   gpu:A100:8   gpu:A100:5(IDX:0-3,6),mps:0\n"
                           "cpu1   (null)       gpu:0\n")

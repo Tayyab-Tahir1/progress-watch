@@ -126,7 +126,8 @@ def setup_console() -> None:
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="progress", add_help=False, usage=argparse.SUPPRESS)
     ap.add_argument("targets", nargs="*")
-    ap.add_argument("-H", "--hosts", nargs="+", action="extend", default=[], metavar="HOST")
+    ap.add_argument("-H", "--hosts", "--host", nargs="+", action="extend", default=[],
+                    metavar="HOST")
     ap.add_argument("-i", "--interval", type=float, default=None, metavar="SECONDS")
     ap.add_argument("-p", "--project", metavar="NAME|FILE|none")
     ap.add_argument("-j", "--jobs", metavar="REGEX")
@@ -145,16 +146,15 @@ def parser() -> argparse.ArgumentParser:
 def build(args: argparse.Namespace) -> tuple[list[Host], float, tuple | None, list[str]]:
     """Hosts, refresh interval, the project file asked for (or in this folder), and the hosts
     given on the command line (to remember)."""
-    words = split_targets(args.targets)
+    given = split_targets(args.hosts) + split_targets(args.targets)
     interval = 1.0
-    if words and re.fullmatch(r"\d+(\.\d+)?", words[-1]):
-        interval = float(words.pop())
+    if given and re.fullmatch(r"\d+(\.\d+)?", given[-1]):
+        interval = float(given.pop())                  # `--hosts hpc lab 1` as well
     if args.interval is not None:
         interval = args.interval
     if interval <= 0:
         raise SystemExit("progress: --interval must be above 0")
     found = find_config(args.project, Path.cwd())
-    given = split_targets(args.hosts) + words
     aliases = given or list(read_file(found).get("hosts", {})) or load_hosts() or [SELF]
     mode = default_mode() if args.ssh_mode == "auto" else args.ssh_mode
     hosts = [Host(a, "this machine" if a == SELF else ssh_target(a)[-1], mode=mode)

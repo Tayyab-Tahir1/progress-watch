@@ -318,15 +318,25 @@ def node_names(text: str) -> list[str]:
 
 
 def parse_alloc(text: str) -> dict:
-    """`scontrol -d show job` excerpts ('#JOB <id>' then lines) -> {jobid: [(node, gres)]}."""
-    out, job = {}, None
+    """`scontrol -d show job` excerpts ('#JOB <id>', then its 'JobId=' and 'GRES=' lines)
+    -> {jobid: [(node, gres)]}.
+
+    Asked for an array's first task, scontrol prints every task of the array: only the record
+    of the job asked for counts. Finished tasks print an empty 'GRES=' and are skipped.
+    """
+    out, job, record = {}, None, None
     for line in text.splitlines():
         if line.startswith("#JOB "):
-            job = line.split()[1]
+            job, record = line.split()[1], None
             out[job] = []
-        elif job and "Nodes=" in line and "GRES=" in line:
-            node = re.search(r"Nodes=(\S+)", line).group(1)
-            out[job].append((node, re.search(r"GRES=(\S+)", line).group(1)))
+            continue
+        m = re.search(r"\bJobId=(\d+)", line)
+        if m:
+            record = m.group(1)
+            continue
+        node, gres = re.search(r"Nodes=(\S+)", line), re.search(r"\bGRES=(\S+)", line)
+        if job and node and gres and record in (None, job):
+            out[job].append((node.group(1), gres.group(1)))
     return out
 
 
@@ -367,7 +377,7 @@ def poll_slurm(h: Host, pattern: str | None) -> None:
                  f"sacct -u $USER -X -n -P -S {since} -o {fields} 2>/dev/null "
                  f"|| sacct -u $USER -X -n -P -S {since} -o JobID,JobName,State 2>/dev/null; "
                  "echo '#ALLOC'; for j in $(squeue -u $USER -h -t R -o %A); do echo \"#JOB $j\"; "
-                 "scontrol -d show job $j 2>/dev/null | grep 'GRES='; done; echo '#NODES'; "
+                 "scontrol -d show job $j 2>/dev/null | grep -E 'JobId=|GRES='; done; echo '#NODES'; "
                  "n=$(squeue -u $USER -h -t R -o %N | sort -u | paste -sd, -); "
                  "[ -n \"$n\" ] && sinfo -N -h -n \"$n\" -O 'NodeList:40,Gres:80,GresUsed:120' "
                  "2>/dev/null; echo \"#NOW $(date +%Y-%m-%dT%H:%M:%S)\"")
