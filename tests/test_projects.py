@@ -89,6 +89,8 @@ def test_project_from_the_command_line_or_this_folder(tmp_path):
     assert cli.pick(args, projects, hosts, None, interactive=False) is None
     args = cli.parser().parse_known_args(["hpc", "--project", "none"])[0]
     assert cli.pick(args, projects, hosts, None, interactive=True) is None
+    args = cli.parser().parse_known_args(["hpc"])[0]
+    assert cli.pick(args, projects[:1], hosts, None, interactive=False) == {"sweep"}  # only one
 
 
 def test_a_chosen_project_with_a_file_gets_its_grid_and_labels(tmp_path):

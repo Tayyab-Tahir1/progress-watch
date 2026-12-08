@@ -186,8 +186,11 @@ def pick(args: argparse.Namespace, projects: list, hosts: list[Host], found: tup
             return {key}
         names = ", ".join(p.name for p in projects) or "none"
         raise SystemExit(f"progress: no project {args.project!r} on these hosts (found: {names})")
-    if interactive and sum(1 for p in projects if p.hosts) > 1:
-        return choose([p for p in projects if p.hosts], hosts)
+    present = [p for p in projects if p.hosts]
+    if len(present) == 1:
+        return {present[0].key}                        # the only one: shown with its grid
+    if interactive and present:
+        return choose(present, hosts)
     return None
 
 
