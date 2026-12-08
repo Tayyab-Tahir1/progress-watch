@@ -54,6 +54,10 @@ def test_the_screen_shows_only_the_chosen_project():
     only = V.frame(hosts, None, "t", 1.0, color=False, selected={"sweep"})
     assert "llm-eval" not in only and "sw_main" in only and "gpu-a01" in only
     assert "python (sweep), 1 other" in only
+    hosts[0].jobs["sw_main"] = {"done": 126, "running": 0, "pending": 0, "failed": 0,
+                                "cancelled": 0}
+    busy = V.frame(hosts, None, "t", 1.0, color=False, selected={"sweep"})
+    assert "ETA --" in busy and "ETA done" not in busy   # box still runs a sweep process
     other = V.frame(hosts, None, "t", 1.0, color=False, selected={"llmeval"})
     assert "sw_main" not in other and "gpu-a01" not in other and "1 other" not in other
 

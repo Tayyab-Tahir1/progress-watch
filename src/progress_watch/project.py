@@ -54,15 +54,18 @@ def save_hosts(hosts: list[str]) -> None:
 
 
 def registered() -> dict[str, Path]:
-    """Registered project files by name (default.json and anything unreadable left out)."""
+    """Registered project files by name. A registration whose file was deleted or cannot be
+    read is left out, as is default.json: a missing file never stops progress."""
     out = {}
     for f in sorted(CONFIG_DIR.glob("*.json")) if CONFIG_DIR.is_dir() else []:
-        if f.stem == "default":
+        if f.stem == "default" or not f.is_file():   # is_file: False for a dangling link
             continue
         try:
-            out[f.stem] = resolve(f)[0]
-        except SystemExit:
+            path = resolve(f)[0]
+            json.loads(path.read_text(encoding="utf-8"))
+        except (SystemExit, OSError, ValueError):
             continue
+        out[f.stem] = path
     return out
 
 

@@ -102,6 +102,18 @@ def test_symlinked_registrations_still_work(tmp_path):
             PR.register(bad, str(tmp_path / "p.json"))
 
 
+def test_registrations_whose_file_was_deleted_are_ignored(tmp_path):
+    cfg = PR.CONFIG_DIR
+    (tmp_path / "p.json").write_text("{}")
+    PR.register("gone", str(tmp_path / "p.json"))
+    (tmp_path / "p.json").unlink()                     # the user deleted the project file
+    (cfg / "broken.json").write_text("{not json")
+    if os.name != "nt":
+        os.symlink(tmp_path / "missing.json", cfg / "dangling.json")
+    assert PR.registered() == {}
+    assert PR.find_config("dangling", tmp_path) is None
+
+
 def test_folder_names_give_projects():
     assert PR.dir_project("/home/me/sweep/jobstats") == ("sweep", "sweep")
     assert PR.dir_project("/gpfs/home/me/Image_Sweep_HPC/code/slurm") == ("imagesweep",

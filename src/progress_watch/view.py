@@ -142,7 +142,8 @@ def projects_view(p: Paint, projects: list[Project], cols: int) -> list[str]:
         if total:
             rate = x.rate()
             left = x.total("running") + x.total("pending")
-            eta = clock(left / rate) if rate > 0 and left else "--" if left else "done"
+            busy = left or x.total("procs")                # GPU processes have no total
+            eta = clock(left / rate) if rate > 0 and left else "--" if busy else "done"
             line += (f"{p.bar(x.total('done') / total, w)} {x.total('done'):4d}/{total:<4d}"
                      f"  ETA {eta:<8} ")
         line += x.summary(short=True) if x.active else p("d", x.summary(short=True))
